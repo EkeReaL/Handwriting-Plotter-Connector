@@ -597,6 +597,37 @@ class PlotterState:
                 f"G0 Z{LOGICAL_Z_UP:.2f} F{Z_FEED}",
             ]
             return self._enqueue_lines_unlocked(lines)
+    def queue_manual_action(self, action: str) -> int:
+        with self.lock:
+            if action == "up":
+                if len(self.queue) >= MAX_QUEUE_LINES:
+                    return 0
+                self.queue.appendleft(f"G0 Z{LOGICAL_Z_UP:.2f} F{Z_FEED}")
+                self.total_lines_queued += 1
+                return 1
+            if action == "down":
+                if len(self.queue) >= MAX_QUEUE_LINES:
+                    return 0
+                self.queue.appendleft(f"G0 Z{LOGICAL_Z_DOWN:.2f} F{Z_FEED}")
+                self.total_lines_queued += 1
+                return 1
+            if action == "corners":
+                lines = [
+                    f"G0 Z{LOGICAL_Z_UP:.2f} F{Z_FEED}",
+                    "G0 X0.00 Y0.00 F3000",
+                    f"G0 X{A5_WIDTH_MM:.2f} Y0.00 F3000",
+                    f"G0 X{A5_WIDTH_MM:.2f} Y{A5_HEIGHT_MM:.2f} F3000",
+                    f"G0 X0.00 Y{A5_HEIGHT_MM:.2f} F3000",
+                    "G0 X0.00 Y0.00 F3000",
+                ]
+                return self._enqueue_lines_unlocked(lines)
+            if action == "home":
+                lines = [
+                    "G28",
+                    f"G0 Z{LOGICAL_Z_UP:.2f} F{Z_FEED}",
+                ]
+                return self._enqueue_lines_unlocked(lines)
+            return 0
 
     def reset(self, mode: str) -> None:
         with self.lock:
