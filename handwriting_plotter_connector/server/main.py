@@ -44,12 +44,12 @@ REQUIRED_STABLE_FRAMES = int(os.getenv("REQUIRED_STABLE_FRAMES", "1"))
 # Mantıksal G-code parametreleri (fiziksel X/Y ofseti ve Z yüksekliği ESP32U'da uygulanır)
 RAPID_FEED = int(os.getenv("RAPID_FEED", "3600"))
 DRAW_FEED = int(os.getenv("DRAW_FEED", "1200"))
-Z_FEED = int(os.getenv("Z_FEED", "1500"))
+Z_FEED = int(os.getenv("Z_FEED", "300"))
 LOGICAL_Z_UP = 5.0
 LOGICAL_Z_DOWN = 0.0
 MAX_QUEUE_LINES = int(os.getenv("MAX_QUEUE_LINES", "25000"))
 
-app = FastAPI(title="Bulut El Yazisi Plotter API", version="1.0.0")
+app = FastAPI(title="Bulut El Yazisi Plotter API", version="1.1.0")
 
 
 class CornersPayload(BaseModel):
@@ -151,7 +151,6 @@ def compute_skin_ratio(bgr: np.ndarray) -> float:
     lower = np.array([40, 133, 77], dtype=np.uint8)
     upper = np.array([255, 175, 127], dtype=np.uint8)
     skin = cv2.inRange(ycrcb, lower, upper)
-    # 1-2 px gürültüyü temizle
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     skin = cv2.morphologyEx(skin, cv2.MORPH_OPEN, k)
     return float(cv2.countNonZero(skin)) / float(bgr.shape[0] * bgr.shape[1])
@@ -169,7 +168,6 @@ def remove_small_components(mask: np.ndarray, min_area: int) -> np.ndarray:
 def skeletonize_binary(mask: np.ndarray) -> np.ndarray:
     if hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "thinning"):
         return cv2.ximgproc.thinning(mask, thinningType=cv2.ximgproc.THINNING_ZHANGSUEN)
-    # Yedek morfolojik iskeletleştirme
     skel = np.zeros(mask.shape, np.uint8)
     element = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
     work = mask.copy()
@@ -238,7 +236,6 @@ def trace_skeleton_to_polylines(
 
     polylines: List[np.ndarray] = []
 
-    # 1. Geçiş: Uç noktalardan (derece == 1) başla
     for r, c in np.argwhere(deg == 1):
         if visited[r, c] == 0:
             path = walk(int(r), int(c), attach_visited_neighbor=False)
@@ -248,7 +245,6 @@ def trace_skeleton_to_polylines(
                 if len(approx) >= 2:
                     polylines.append(approx.reshape(-1, 2))
 
-    # 2. Geçiş: Kalan kapalı döngüler (o, 0, e...) ve kavşak dalları
     for r, c in np.argwhere((bw == 1) & (visited == 0)):
         if visited[r, c] == 0:
             is_dot = int(deg[r, c]) == 0
@@ -361,11 +357,9 @@ class PlotterState:
 
     def _build_ink_preview(self, warped: np.ndarray, polylines: List[np.ndarray]) -> bytes:
         vis = (warped.astype(np.float32) * 0.65).astype(np.uint8)
-        # Önceden gönderilmiş mürekkep: hafif mavi
         vis[self.committed_mask > 0] = (
             vis[self.committed_mask > 0].astype(np.float32) * 0.5 + np.array([130, 60, 0])
         ).astype(np.uint8)
-        # Yeni çıkarılan çizgiler: parlak yeşil + başlangıç kırmızı nokta
         for pl in polylines:
             pts_i = np.round(pl).astype(np.int32).reshape(-1, 1, 2)
             cv2.polylines(vis, [pts_i], False, (0, 255, 70), 2, cv2.LINE_AA)
@@ -381,7 +375,6 @@ class PlotterState:
 
             h, w = img.shape[:2]
 
-            # 1) Kağıt köşeleri (manuel > kilitli > otomatik tespit > tam kadraj)
             if self.manual_corners_norm is not None:
                 corners = self.manual_corners_norm.copy()
                 corners[:, 0] *= w
@@ -410,7 +403,6 @@ class PlotterState:
             norm = compute_normalized_gray(gray)
             skin_ratio = compute_skin_ratio(warped)
 
-            # 2) El / ten rengi kontrolü
             if not force and skin_ratio > MAX_SKIN_RATIO:
                 self.prev_gray = gray
                 self.stable_streak = 0
@@ -423,7 +415,6 @@ class PlotterState:
                     "queue_len": len(self.queue),
                 }
 
-            # 3) İlk temiz referans kare (baseline)
             if self.baseline_gray is None or self.baseline_norm is None:
                 self.baseline_gray = gray.copy()
                 self.baseline_norm = norm.copy()
@@ -438,7 +429,6 @@ class PlotterState:
                     "queue_len": len(self.queue),
                 }
 
-            # 4) Ardışık kare hareket kontrolü
             motion_ratio = 0.0
             if self.prev_gray is not None:
                 frame_diff = cv2.absdiff(gray, self.prev_gray)
@@ -456,7 +446,6 @@ class PlotterState:
                     "queue_len": len(self.queue),
                 }
 
-            # 5) Kalın koyu nesne (kalem gövdesi, kol, sert gölge) kontrolü
             raw_dark = ((self.baseline_gray.astype(np.int16) - gray.astype(np.int16)) > 48).astype(np.uint8) * 255
             k_thick = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
             thick_obj = cv2.erode(raw_dark, k_thick)
@@ -483,11 +472,9 @@ class PlotterState:
                     "queue_len": len(self.queue),
                 }
 
-            # 6) Yalnızca yeni eklenen mürekkebin çıkarılması
             norm_diff = self.baseline_norm.astype(np.int16) - norm.astype(np.int16)
             ink_mask = ((norm_diff > INK_DIFF_THRESH) & (norm < INK_NORM_MAX)).astype(np.uint8) * 255
 
-            # Kenar taşma bandını sıfırla
             m = BORDER_MARGIN_PX
             ink_mask[:m, :] = 0
             ink_mask[-m:, :] = 0
@@ -516,7 +503,6 @@ class PlotterState:
                     "queue_len": len(self.queue),
                 }
 
-            # 7) İskeletleştirme ve vektörleştirme
             skel = skeletonize_binary(new_ink)
             if cv2.countNonZero(skel) > MAX_SKELETON_PIXELS:
                 self.frames_skipped += 1
@@ -552,8 +538,9 @@ class PlotterState:
             self.last_pen_px = (float(ordered[-1][-1, 0]), float(ordered[-1][-1, 1]))
             self.total_strokes += len(ordered)
 
-            # İşlenen mürekkebi tekrar çizmemek için hafif genişleterek işaretle
-            d_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (COMMIT_DILATE_PX * 2 + 1, COMMIT_DILATE_PX * 2 + 1))
+            d_k = cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (COMMIT_DILATE_PX * 2 + 1, COMMIT_DILATE_PX * 2 + 1)
+            )
             committed_add = cv2.dilate(new_ink, d_k)
             self.committed_mask = cv2.bitwise_or(self.committed_mask, committed_add)
             self.debug_ink_jpg = self._build_ink_preview(warped, ordered)
@@ -597,6 +584,7 @@ class PlotterState:
                 f"G0 Z{LOGICAL_Z_UP:.2f} F{Z_FEED}",
             ]
             return self._enqueue_lines_unlocked(lines)
+
     def queue_manual_action(self, action: str) -> int:
         with self.lock:
             if action == "up":
@@ -751,6 +739,15 @@ def queue_test_square(x_api_key: Optional[str] = Header(default=None)) -> Dict:
     return {"ok": True, "queued_lines": added}
 
 
+@app.post("/api/action/{action}")
+def queue_action(action: str, x_api_key: Optional[str] = Header(default=None)) -> Dict:
+    verify_key(x_api_key)
+    if action not in ("up", "down", "corners", "home"):
+        raise HTTPException(status_code=400, detail="Gecersiz action")
+    added = state.queue_manual_action(action)
+    return {"ok": added > 0, "action": action, "queued_lines": added}
+
+
 @app.get("/api/status")
 def get_status(x_api_key: Optional[str] = Header(default=None)) -> Dict:
     verify_key(x_api_key)
@@ -801,6 +798,10 @@ DASHBOARD_HTML = """<!doctype html>
   <button onclick="post('/api/reset?mode=queue')">Kuyrugu Temizle</button>
   <button onclick="post('/api/reset?mode=all')">Tam Sifirla</button>
   <button onclick="post('/api/test_square')">Test Karesi Ekle</button>
+  <button onclick="post('/api/action/home')">Home (h)</button>
+  <button onclick="post('/api/action/up')">Kalem Yukari (u)</button>
+  <button onclick="post('/api/action/down')">Kalem Asagi (d)</button>
+  <button onclick="post('/api/action/corners')">4 Kose Testi (c)</button>
   <input id="fileIn" type="file" accept="image/*" onchange="uploadTest(event)">
 </div>
 <div class="grid">
