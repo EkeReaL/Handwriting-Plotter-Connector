@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: el-yazisi-plotter-api
+    runtime: python
+    plan: free
+    rootDir: server
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /health
+    envVars:
+      - key: API_KEY
+        value: plotter-gizli-anahtar-2026
+      - key: A5_WIDTH_MM
+        value: "210"
+      - key: A5_HEIGHT_MM
+        value: "148"
+      - key: INK_DIFF_THRESH
+        value: "34"
+      - key: REQUIRED_STABLE_FRAMES
+        value: "1"
