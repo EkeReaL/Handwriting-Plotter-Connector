@@ -5,6 +5,7 @@ import re
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import cv2
@@ -15,7 +16,7 @@ from pydantic import BaseModel
 
 # ===================== TEMEL YAPILANDIRMA =====================
 API_KEY = os.getenv("API_KEY", "plotter-gizli-anahtar-2026")
-PX_PER_MM = float(os.getenv("PX_PER_MM", "8.0"))  # Dikey A5: 1184x1680 px
+PX_PER_MM = float(os.getenv("PX_PER_MM", "6.0"))  # Dikey A5: 888x1260 px
 
 INVERT_X = os.getenv("INVERT_X", "0") == "1"
 INVERT_Y = os.getenv("INVERT_Y", "0") == "1"
@@ -31,9 +32,11 @@ Z_MIN_HARD = 0.0
 Z_MAX_HARD = 40.0
 PROBE_Z_MIN = -6.0
 PROBE_Z_MAX = 0.5
-MAX_QUEUE_LINES = int(os.getenv("MAX_QUEUE_LINES", "40000"))
+MAX_QUEUE_LINES = int(os.getenv("MAX_QUEUE_LINES", "30000"))
+MAX_STROKES_GUARD = 4000
+MAX_LINES_GUARD = 12000
 
-app = FastAPI(title="Bulut El Yazisi Plotter API", version="3.0.0")
+app = FastAPI(title="Bulut El Yazisi Plotter API", version="4.0.0")
 
 
 class CornersPayload(BaseModel):
@@ -51,31 +54,84 @@ class ProbeZPayload(BaseModel):
 
 class SettingsPayload(BaseModel):
     px_per_mm: Optional[float] = None
-    orientation: Optional[str] = None      # "portrait" | "landscape"
-    detection_mode: Optional[str] = None   # "diff" | "single"
-    ink_high: Optional[int] = None
-    ink_low_ratio: Optional[float] = None
-    shadow_kernel: Optional[int] = None
-    border_margin_px: Optional[int] = None
-    bridge_px: Optional[int] = None
-    spur_len: Optional[int] = None
+    orientation: Optional[str] = None       # "portrait" | "landscape"
+    run_mode: Optional[str] = None          # "manual" | "auto_new"
+    text_dir: Optional[str] = None          # "lr" | "tb_rl" | "tb_lr" | "rl"
+    sauvola_win_mm: Optional[float] = None
+    sauvola_k: Optional[float] = None
+    min_contrast: Optional[int] = None
+    border_margin_mm: Optional[float] = None
+    min_area_mm2: Optional[float] = None
+    min_dot_mm2: Optional[float] = None
+    max_stroke_r_mm: Optional[float] = None
     stitch_mm: Optional[float] = None
     simplify_mm: Optional[float] = None
-    smooth_passes: Optional[int] = None
     min_stroke_mm: Optional[float] = None
-    min_area: Optional[int] = None
-    skin_filter: Optional[bool] = None
-    shadow_suppress: Optional[bool] = None
-    object_filter: Optional[bool] = None
-    obj_diff_thresh: Optional[int] = None
-    obj_thick_r: Optional[float] = None
-    obj_min_core_px: Optional[int] = None
+    match_tol_mm: Optional[float] = None
     confirm_frames: Optional[int] = None
+    skin_filter: Optional[bool] = None
+    show_boxes: Optional[bool] = None
+    show_travel: Optional[bool] = None
     z_down_mm: Optional[float] = None
     z_up_mm: Optional[float] = None
     bed_origin_x: Optional[float] = None
     bed_origin_y: Optional[float] = None
-    move_now: Optional[str] = None         # "up" | "down" | None
+    move_now: Optional[str] = None          # "up" | "down" | None
+
+
+@dataclass
+class InkComp:
+    cid: int
+    x: int
+    y: int
+    w: int
+    h: int
+    area_px: int
+    max_r_px: float
+    mean_contrast: float
+    sub_mask: np.ndarray  # uint8 0/255 (y:y+h, x:x+w)
+    u0: float = 0.0
+    v0: float = 0.0
+    u1: float = 0.0
+    v1: float = 0.0
+    uc: float = 0.0
+    vc: float = 0.0
+    uw: float = 0.0
+    vh: float = 0.0
+    is_dot: bool = False
+    is_rule: bool = False
+
+
+@dataclass
+class Glyph:
+    mains: List[InkComp] = field(default_factory=list)
+    marks: List[InkComp] = field(default_factory=list)
+    u0: float = 0.0
+    v0: float = 0.0
+    u1: float = 0.0
+    v1: float = 0.0
+    uc: float = 0.0
+    vc: float = 0.0
+    is_rule: bool = False
+
+    def recalc(self) -> None:
+        all_c = self.mains + self.marks
+        if not all_c:
+            return
+        self.u0 = min(c.u0 for c in all_c)
+        self.v0 = min(c.v0 for c in all_c)
+        self.u1 = max(c.u1 for c in all_c)
+        self.v1 = max(c.v1 for c in all_c)
+        self.uc = 0.5 * (self.u0 + self.u1)
+        self.vc = 0.5 * (self.v0 + self.v1)
+
+    def px_bbox(self) -> Tuple[int, int, int, int]:
+        all_c = self.mains + self.marks
+        x0 = min(c.x for c in all_c)
+        y0 = min(c.y for c in all_c)
+        x1 = max(c.x + c.w for c in all_c)
+        y1 = max(c.y + c.h for c in all_c)
+        return x0, y0, x1, y1
 
 
 # ===================== YARDIMCI FONKSİYONLAR =====================
@@ -108,7 +164,6 @@ def order_quad_points(pts: np.ndarray) -> Optional[np.ndarray]:
 
 
 def detect_paper_quad(img: np.ndarray) -> Optional[np.ndarray]:
-    # Tam cozunurlukte kagit kose tespiti (640px kucultme yok)
     h, w = img.shape[:2]
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     blur_k = max(5, (min(h, w) // 160) | 1)
@@ -149,168 +204,7 @@ def warp_paper(img: np.ndarray, corners: np.ndarray, warp_w: int, warp_h: int) -
     return cv2.warpPerspective(img, mat, (warp_w, warp_h), flags=cv2.INTER_CUBIC)
 
 
-def compute_shadow_free_bgr(bgr: np.ndarray, bg_kernel: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    # Tam cozunurlukte 3-kanal (BGR) golge bolumu: kucultme ve murekkep bulaniklastirma yok.
-    # Mavi/kirmizi/siyah/kursun kalemlerin tamami en yuksek kanal dususunde yakalanir.
-    k = max(13, bg_kernel | 1)
-    se = cv2.getStructuringElement(cv2.MORPH_RECT, (k, k))
-    bg_bgr = cv2.morphologyEx(bgr, cv2.MORPH_CLOSE, se)
-    bg_safe = np.maximum(bg_bgr, 20).astype(np.float32)
-    flat_bgr = np.clip((bgr.astype(np.float32) * 255.0) / bg_safe, 0.0, 255.0).astype(np.uint8)
-    flat_gray = cv2.cvtColor(flat_bgr, cv2.COLOR_BGR2GRAY)
-    bg_gray = cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2GRAY)
-    return flat_bgr, flat_gray, bg_gray
-
-
-def fit_quadratic_surface_lab(lab: np.ndarray, margin: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    # Her piksel dahil edilerek blok-normal-denklem ile tam cozunurluklu en kucuk kareler yuzeyi
-    # (atlamanin/alt-orneklemenin aksine matematiksel olarak birebir tam cozum verir, RAM tuketimi dusuktur)
-    h, w = lab.shape[:2]
-    m = min(margin, h // 4, w // 4)
-    r0, r1 = m, max(m + 1, h - m)
-    c0, c1 = m, max(m + 1, w - m)
-    ys = np.linspace(-1.0, 1.0, h, dtype=np.float32)
-    xs = np.linspace(-1.0, 1.0, w, dtype=np.float32)
-    x_in = xs[c0:c1]
-
-    p45 = float(np.percentile(lab[r0:r1, c0:c1, 0], 45))
-
-    def accum(use_resid: bool, coef_l1: Optional[np.ndarray]) -> Tuple[np.ndarray, np.ndarray, int]:
-        ata = np.zeros((6, 6), dtype=np.float64)
-        aty = np.zeros((6, 3), dtype=np.float64)
-        cnt = 0
-        for ry in range(r0, r1, 128):
-            re_y = min(r1, ry + 128)
-            strip = lab[ry:re_y, c0:c1].astype(np.float32)
-            yy_s = np.broadcast_to(ys[ry:re_y, None], (re_y - ry, c1 - c0))
-            xx_s = np.broadcast_to(x_in[None, :], (re_y - ry, c1 - c0))
-            if use_resid and coef_l1 is not None:
-                l_pred = (
-                    coef_l1[0]
-                    + coef_l1[1] * xx_s
-                    + coef_l1[2] * yy_s
-                    + coef_l1[3] * (xx_s * xx_s)
-                    + coef_l1[4] * (xx_s * yy_s)
-                    + coef_l1[5] * (yy_s * yy_s)
-                )
-                resid = strip[:, :, 0] - l_pred
-                sel = (resid > -10.0) & (resid < 16.0)
-            else:
-                sel = strip[:, :, 0] >= p45
-            if not np.any(sel):
-                continue
-            xv = xx_s[sel]
-            yv = yy_s[sel]
-            d = np.column_stack([np.ones_like(xv), xv, yv, xv * xv, xv * yv, yv * yv]).astype(np.float64)
-            vals = strip[sel].astype(np.float64)
-            ata += d.T @ d
-            aty += d.T @ vals
-            cnt += d.shape[0]
-        return ata, aty, cnt
-
-    ata1, aty1, cnt1 = accum(False, None)
-    if cnt1 < 20:
-        means = np.mean(lab[r0:r1, c0:c1].reshape(-1, 3), axis=0).astype(np.float32)
-        return (
-            np.full((h, w), means[0], dtype=np.float32),
-            np.full((h, w), means[1], dtype=np.float32),
-            np.full((h, w), means[2], dtype=np.float32),
-        )
-    reg = np.eye(6, dtype=np.float64) * 1e-6
-    coef_l1 = np.linalg.solve(ata1 + reg, aty1[:, 0])
-    ata2, aty2, cnt2 = accum(True, coef_l1)
-    coef = np.linalg.solve(ata2 + reg, aty2) if cnt2 >= 40 else np.linalg.solve(ata1 + reg, aty1)
-    coef = coef.astype(np.float32)
-
-    s0 = np.empty((h, w), dtype=np.float32)
-    s1 = np.empty((h, w), dtype=np.float32)
-    s2 = np.empty((h, w), dtype=np.float32)
-    x2_full = xs * xs
-    for ry in range(0, h, 128):
-        re_y = min(h, ry + 128)
-        yy = ys[ry:re_y, None]
-        xx = xs[None, :]
-        y2 = yy * yy
-        xy = xx * yy
-        for out_arr, ch_i in ((s0, 0), (s1, 1), (s2, 2)):
-            cf = coef[:, ch_i]
-            out_arr[ry:re_y, :] = (
-                cf[0] + cf[1] * xx + cf[2] * yy + cf[3] * x2_full[None, :] + cf[4] * xy + cf[5] * y2
-            )
-    return s0, s1, s2
-
-
-def detect_foreign_object(
-    lab: np.ndarray,
-    margin: int,
-    mode: str,
-    baseline_lab: Optional[np.ndarray],
-    obj_diff_thresh: int,
-    obj_thick_r: float,
-    obj_min_core_px: int,
-    res_scale: float = 1.0,
-    committed_mask: Optional[np.ndarray] = None,
-) -> Tuple[bool, np.ndarray, Dict[str, Any]]:
-    h, w = lab.shape[:2]
-    m = min(margin, h // 4, w // 4)
-    curr_f = lab.astype(np.float32)
-
-    if mode == "diff" and baseline_lab is not None and baseline_lab.shape == lab.shape:
-        base_f = baseline_lab.astype(np.float32)
-        b_in = base_f[m:h - m, m:w - m]
-        c_in = curr_f[m:h - m, m:w - m]
-        p75_b = float(np.percentile(b_in[:, :, 0], 75))
-        p75_c = float(np.percentile(c_in[:, :, 0], 75))
-        l_ratio = clamp_f(p75_c / max(20.0, p75_b), 0.65, 1.45)
-        a_shift = clamp_f(float(np.median(c_in[:, :, 1] - b_in[:, :, 1])), -18.0, 18.0)
-        b_shift = clamp_f(float(np.median(c_in[:, :, 2] - b_in[:, :, 2])), -18.0, 18.0)
-        l_exp = np.clip(base_f[:, :, 0] * l_ratio, 0.0, 255.0)
-        abs_dl = np.abs(l_exp - curr_f[:, :, 0])
-        chroma_diff = np.hypot(
-            curr_f[:, :, 1] - (base_f[:, :, 1] + a_shift),
-            curr_f[:, :, 2] - (base_f[:, :, 2] + b_shift),
-        )
-    else:
-        l_surf, a_surf, b_surf = fit_quadratic_surface_lab(lab, m)
-        abs_dl = np.abs(curr_f[:, :, 0] - l_surf)
-        chroma_diff = np.hypot(curr_f[:, :, 1] - a_surf, curr_f[:, :, 2] - b_surf)
-
-    obj_raw = ((abs_dl >= float(obj_diff_thresh)) | (chroma_diff >= 12.0)).astype(np.uint8) * 255
-    obj_raw[:m, :] = 0
-    obj_raw[h - m:, :] = 0
-    obj_raw[:, :m] = 0
-    obj_raw[:, w - m:] = 0
-
-    if mode == "diff" and committed_mask is not None and committed_mask.shape == obj_raw.shape:
-        obj_raw[committed_mask > 0] = 0
-
-    # Kapatma (MORPH_CLOSE) uygulanmaz: M / a / h gibi yakin harfler tek blok gibi yapismaz
-    dist = cv2.distanceTransform(obj_raw, cv2.DIST_L2, 5)
-    max_r = float(dist.max()) if dist.size else 0.0
-    thick_core = (dist >= float(obj_thick_r)).astype(np.uint8) * 255
-    core_px = int(cv2.countNonZero(thick_core))
-
-    blocked = core_px >= int(obj_min_core_px)
-    vis_mask = np.zeros((h, w), dtype=np.uint8)
-    if blocked:
-        dil_r = max(int(round(9 * res_scale)), int(math.ceil(obj_thick_r * 2.0)) + int(round(5 * res_scale)))
-        k_vis = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil_r | 1, dil_r | 1))
-        grown = cv2.dilate(thick_core, k_vis)
-        k_vclose = max(5, int(round(7 * res_scale)) | 1)
-        soft_obj = cv2.dilate(obj_raw, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_vclose, k_vclose)))
-        vis_mask = cv2.bitwise_and(grown, soft_obj)
-        if cv2.countNonZero(vis_mask) == 0:
-            vis_mask = thick_core
-
-    info = {
-        "core_px": core_px,
-        "max_thick_px": round(max_r * 2.0, 1),
-        "area_ratio": round(float(cv2.countNonZero(obj_raw)) / float(max(1, h * w)), 4),
-    }
-    return blocked, vis_mask, info
-
-
-def compute_skin_ratio(bgr: np.ndarray, margin: int, res_scale: float = 1.0) -> float:
+def compute_skin_ratio(bgr: np.ndarray, margin: int) -> float:
     h, w = bgr.shape[:2]
     m = min(margin, h // 4, w // 4)
     crop = bgr[m:h - m, m:w - m]
@@ -322,41 +216,379 @@ def compute_skin_ratio(bgr: np.ndarray, margin: int, res_scale: float = 1.0) -> 
     mask_s = hsv[:, :, 1] >= 48
     mask_h = (hsv[:, :, 0] <= 26) | (hsv[:, :, 0] >= 165)
     skin = np.where((mask_y > 0) & mask_s & mask_h, 255, 0).astype(np.uint8)
-    k5 = max(3, int(round(5 * res_scale)) | 1)
-    skin = cv2.morphologyEx(skin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k5, k5)))
+    skin = cv2.morphologyEx(skin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
     return float(cv2.countNonZero(skin)) / float(crop.shape[0] * crop.shape[1])
 
 
-def hysteresis_threshold(score: np.ndarray, low_th: float, high_th: float) -> np.ndarray:
-    low_mask = (score >= low_th).astype(np.uint8) * 255
-    high_mask = score >= high_th
-    if not np.any(high_mask):
-        return np.zeros_like(low_mask)
-    num_labels, labels = cv2.connectedComponents(low_mask, connectivity=8)
-    if num_labels <= 1:
-        return np.zeros_like(low_mask)
-    hits = np.unique(labels[high_mask])
-    hits = hits[hits > 0]
-    if hits.size == 0:
-        return np.zeros_like(low_mask)
-    keep = np.zeros(num_labels, dtype=np.uint8)
-    keep[hits] = 255
-    return keep[labels]
+# ===================== 1. SAUVOLA İKİLİLEŞTİRME & PARÇA ÇIKARMA =====================
+def sauvola_binarize(
+    gray: np.ndarray, win_px: int, k: float, min_contrast: float, r: float = 128.0
+) -> Tuple[np.ndarray, np.ndarray]:
+    # Kenar koruyucu yumusatma (kagit greni + JPEG blok gurusunu temizler, ince kalem cizgisini korur)
+    smooth = cv2.bilateralFilter(gray, 5, 18, 18)
+    w = max(15, int(win_px) | 1)
+    f = smooth.astype(np.float32)
+    mean = cv2.boxFilter(f, cv2.CV_32F, (w, w), borderType=cv2.BORDER_REFLECT_101)
+    mean_sq = cv2.boxFilter(f * f, cv2.CV_32F, (w, w), borderType=cv2.BORDER_REFLECT_101)
+    var = np.maximum(mean_sq - mean * mean, 0.0)
+    std = np.sqrt(var)
+
+    thresh = mean * (1.0 + float(k) * ((std / r) - 1.0))
+    contrast = mean - f
+    ink = (f < thresh) & (contrast >= float(min_contrast))
+    return (ink.astype(np.uint8)) * 255, contrast
 
 
-def filter_components(mask: np.ndarray, min_area: int) -> Tuple[np.ndarray, List[int]]:
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-    if num_labels <= 1:
-        return np.zeros_like(mask), []
-    areas = stats[:, cv2.CC_STAT_AREA]
-    keep = np.where(areas >= max(1, min_area), 255, 0).astype(np.uint8)
-    keep[0] = 0
-    kept_areas = [int(areas[i]) for i in range(1, num_labels) if areas[i] >= max(1, min_area)]
-    return keep[labels], kept_areas
+def extract_ink_components(
+    gray: np.ndarray,
+    px_per_mm: float,
+    win_mm: float,
+    sauvola_k: float,
+    min_contrast: int,
+    border_margin_mm: float,
+    min_dot_mm2: float,
+    max_stroke_r_mm: float,
+) -> Tuple[np.ndarray, np.ndarray, List[InkComp], bool]:
+    """
+    Donus: (temiz_murekkep_maskesi, engellenen_nesne_maskesi, parcalar, nesne_var_mi)
+    """
+    h, w = gray.shape
+    m = min(int(round(border_margin_mm * px_per_mm)), h // 4, w // 4)
+    win_px = int(round(win_mm * px_per_mm)) | 1
+
+    raw_ink, contrast = sauvola_binarize(gray, win_px, sauvola_k, float(min_contrast))
+    if m > 0:
+        raw_ink[:m, :] = 0
+        raw_ink[h - m:, :] = 0
+        raw_ink[:, :m] = 0
+        raw_ink[:, w - m:] = 0
+
+    clean_mask = np.zeros((h, w), dtype=np.uint8)
+    obj_mask = np.zeros((h, w), dtype=np.uint8)
+    if cv2.countNonZero(raw_ink) == 0:
+        return clean_mask, obj_mask, [], False
+
+    dist = cv2.distanceTransform(raw_ink, cv2.DIST_L2, 5)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(raw_ink, connectivity=8)
+
+    px2_per_mm2 = px_per_mm * px_per_mm
+    min_dot_px = max(3, int(round(min_dot_mm2 * px2_per_mm2)))
+    max_r_px = float(max_stroke_r_mm * px_per_mm)
+    obj_min_area_px = max(120, int(round(18.0 * px2_per_mm2)))
+    page_area = float(h * w)
+    contrast_floor = float(min_contrast) * 1.10
+
+    comps: List[InkComp] = []
+    has_obj = False
+
+    for cid in range(1, num_labels):
+        area = int(stats[cid, cv2.CC_STAT_AREA])
+        if area < min_dot_px:
+            continue
+        x = int(stats[cid, cv2.CC_STAT_LEFT])
+        y = int(stats[cid, cv2.CC_STAT_TOP])
+        bw = int(stats[cid, cv2.CC_STAT_WIDTH])
+        bh = int(stats[cid, cv2.CC_STAT_HEIGHT])
+
+        sub_lbl = labels[y:y + bh, x:x + bw]
+        sub_bool = (sub_lbl == cid)
+        sub_mask = sub_bool.astype(np.uint8) * 255
+        max_r = float(np.max(dist[y:y + bh, x:x + bw][sub_bool]))
+
+        # Yabanci nesne (kalem govdesi / el / koyu buyuk golge): MORPH_CLOSE olmadigi icin harflerle yapismaz
+        if (max_r > max_r_px and area >= obj_min_area_px) or (float(area) / page_area > 0.16):
+            obj_mask[y:y + bh, x:x + bw] |= sub_mask
+            has_obj = True
+            continue
+
+        mean_c = float(np.mean(contrast[y:y + bh, x:x + bw][sub_bool]))
+        if mean_c < contrast_floor:
+            continue
+
+        clean_mask[y:y + bh, x:x + bw] |= sub_mask
+        comps.append(InkComp(
+            cid=cid,
+            x=x,
+            y=y,
+            w=bw,
+            h=bh,
+            area_px=area,
+            max_r_px=max_r,
+            mean_contrast=mean_c,
+            sub_mask=sub_mask,
+        ))
+
+    return clean_mask, obj_mask, comps, has_obj
 
 
+def filter_new_components(
+    comps: List[InkComp],
+    drawn_mask: np.ndarray,
+    px_per_mm: float,
+    match_tol_mm: float,
+    min_dot_mm2: float,
+    min_area_mm2: float,
+) -> List[InkComp]:
+    if not comps:
+        return []
+    if drawn_mask is None or cv2.countNonZero(drawn_mask) == 0:
+        return comps
+
+    tol_px = max(3, int(round(match_tol_mm * px_per_mm)) | 1)
+    k_tol = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (tol_px * 2 + 1, tol_px * 2 + 1))
+    drawn_dil = cv2.dilate(drawn_mask, k_tol)
+
+    px2_per_mm2 = px_per_mm * px_per_mm
+    min_new_px = max(min_dot_mm2, min_area_mm2 * 0.7) * px2_per_mm2
+
+    new_comps: List[InkComp] = []
+    next_cid = 100000
+    for c in comps:
+        d_sub = drawn_dil[c.y:c.y + c.h, c.x:c.x + c.w]
+        overlap_px = int(cv2.countNonZero(cv2.bitwise_and(c.sub_mask, d_sub)))
+        ov_ratio = float(overlap_px) / float(max(1, c.area_px))
+        if ov_ratio >= 0.60:
+            continue
+        if ov_ratio < 0.30:
+            new_comps.append(c)
+            continue
+
+        # Eski yaziya ucundan dokunan yeni bir harf varsa sadece yeni bolgesini al
+        rem = cv2.bitwise_and(c.sub_mask, cv2.bitwise_not(d_sub))
+        if cv2.countNonZero(rem) < min_new_px:
+            continue
+        nl, lb, st, _ = cv2.connectedComponentsWithStats(rem, connectivity=8)
+        for sid in range(1, nl):
+            sa = int(st[sid, cv2.CC_STAT_AREA])
+            if sa < min_new_px:
+                continue
+            sx = int(st[sid, cv2.CC_STAT_LEFT])
+            sy = int(st[sid, cv2.CC_STAT_TOP])
+            sw = int(st[sid, cv2.CC_STAT_WIDTH])
+            sh = int(st[sid, cv2.CC_STAT_HEIGHT])
+            sm = (lb[sy:sy + sh, sx:sx + sw] == sid).astype(np.uint8) * 255
+            new_comps.append(InkComp(
+                cid=next_cid,
+                x=c.x + sx,
+                y=c.y + sy,
+                w=sw,
+                h=sh,
+                area_px=sa,
+                max_r_px=c.max_r_px,
+                mean_contrast=c.mean_contrast,
+                sub_mask=sm,
+            ))
+            next_cid += 1
+
+    return new_comps
+
+
+# ===================== 2. HARF BÖLÜMLEME VE OKUMA SIRASI =====================
+def map_point_to_reading(x: float, y: float, text_dir: str) -> Tuple[float, float]:
+    if text_dir == "tb_rl":   # 90° sağa dönük (metin yukarıdan aşağı, üstler sağda)
+        return y, -x
+    if text_dir == "tb_lr":   # 90° sola dönük (metin aşağıdan yukarı, üstler solda)
+        return -y, x
+    if text_dir == "rl":      # 180° ters
+        return -x, -y
+    return x, y               # "lr": normal soldan sağa, üstten alta
+
+
+def fill_reading_bbox(c: InkComp, text_dir: str) -> None:
+    pts = [
+        map_point_to_reading(c.x, c.y, text_dir),
+        map_point_to_reading(c.x + c.w, c.y, text_dir),
+        map_point_to_reading(c.x, c.y + c.h, text_dir),
+        map_point_to_reading(c.x + c.w, c.y + c.h, text_dir),
+    ]
+    us = [p[0] for p in pts]
+    vs = [p[1] for p in pts]
+    c.u0, c.u1 = min(us), max(us)
+    c.v0, c.v1 = min(vs), max(vs)
+    c.uc = 0.5 * (c.u0 + c.u1)
+    c.vc = 0.5 * (c.v0 + c.v1)
+    c.uw = c.u1 - c.u0
+    c.vh = c.v1 - c.v0
+
+
+def segment_and_order_glyphs(
+    comps: List[InkComp],
+    px_per_mm: float,
+    text_dir: str,
+    min_area_mm2: float,
+    min_dot_mm2: float,
+) -> List[Glyph]:
+    if not comps:
+        return []
+
+    px2_per_mm2 = px_per_mm * px_per_mm
+    min_main_area = min_area_mm2 * px2_per_mm2
+    min_dot_area = min_dot_mm2 * px2_per_mm2
+
+    for c in comps:
+        fill_reading_bbox(c, text_dir)
+
+    # Referans harf yuksekligi (kucuk noktalar ve dev cizgiler haric)
+    tall_hs = [c.vh for c in comps if max(c.uw, c.vh) >= 2.2 * px_per_mm and c.uw <= 3.5 * c.vh]
+    if tall_hs:
+        h_ref = float(np.percentile(tall_hs, 70))
+    else:
+        h_ref = float(np.median([c.vh for c in comps]))
+    h_ref = clamp_f(h_ref, 3.5 * px_per_mm, 28.0 * px_per_mm)
+
+    mains: List[InkComp] = []
+    marks: List[InkComp] = []
+    rules: List[InkComp] = []
+
+    for c in comps:
+        if c.uw >= 3.2 * h_ref and c.vh <= 0.55 * h_ref:
+            c.is_rule = True
+            rules.append(c)
+        elif max(c.uw, c.vh) <= 0.42 * h_ref and c.area_px >= min_dot_area:
+            aspect = float(max(c.w, c.h)) / float(max(1, min(c.w, c.h)))
+            c.is_dot = (max(c.w, c.h) <= 1.3 * px_per_mm and aspect <= 2.4)
+            marks.append(c)
+        elif c.area_px >= min_main_area:
+            mains.append(c)
+        elif c.area_px >= min_dot_area:
+            # Ince kucuk bir cizgiyse veya nokta ise aday olarak tut
+            aspect = float(max(c.w, c.h)) / float(max(1, min(c.w, c.h)))
+            c.is_dot = (max(c.w, c.h) <= 1.2 * px_per_mm and aspect <= 2.2)
+            marks.append(c)
+
+    # 1. Ana parcalari satirlara ayir (v eksenine gore)
+    mains.sort(key=lambda c: c.vc)
+    lines: List[List[InkComp]] = []
+    line_stats: List[Tuple[float, float, float]] = []  # (med_vc, v0, v1)
+
+    for c in mains:
+        best_li = -1
+        best_dist = float("inf")
+        for li, (mvc, lv0, lv1) in enumerate(line_stats):
+            ov = min(c.v1, lv1) - max(c.v0, lv0)
+            ov_ratio = ov / max(1.0, min(c.vh, lv1 - lv0))
+            dist = abs(c.vc - mvc)
+            if (dist <= 0.55 * h_ref or ov_ratio >= 0.35) and dist < best_dist:
+                best_dist = dist
+                best_li = li
+        if best_li == -1:
+            lines.append([c])
+            line_stats.append((c.vc, c.v0, c.v1))
+        else:
+            lines[best_li].append(c)
+            grp = lines[best_li]
+            line_stats[best_li] = (
+                float(np.median([g.vc for g in grp])),
+                min(g.v0 for g in grp),
+                max(g.v1 for g in grp),
+            )
+
+    # 2. Her satir icinde sol->sag sirala ve ayni harfe ait ust uste binen parcalari birlestir
+    all_glyphs: List[Glyph] = []
+    line_glyph_lists: List[List[Glyph]] = []
+    line_v_centers: List[float] = []
+
+    for li, grp in enumerate(lines):
+        grp.sort(key=lambda c: (c.u0, c.uc))
+        glyphs: List[Glyph] = []
+        for c in grp:
+            merged = False
+            for g in reversed(glyphs[-3:]):
+                # Iki parca yatayda guclu ortusuyorsa (orn. t ust cizgisi, =, kirik H/K) tek harf say
+                ov_u = min(c.u1, g.u1) - max(c.u0, g.u0)
+                min_w = max(1.0, min(c.uw, g.u1 - g.u0))
+                if ov_u >= 0.42 * min_w and c.uw <= 2.2 * h_ref and (g.u1 - g.u0) <= 2.2 * h_ref:
+                    v_gap = max(0.0, max(c.v0 - g.v1, g.v0 - c.v1))
+                    if v_gap <= 0.55 * h_ref:
+                        g.mains.append(c)
+                        g.recalc()
+                        merged = True
+                        break
+            if not merged:
+                ng = Glyph(mains=[c])
+                ng.recalc()
+                glyphs.append(ng)
+        glyphs.sort(key=lambda g: (g.u0, g.uc))
+        line_glyph_lists.append(glyphs)
+        line_v_centers.append(line_stats[li][0])
+        all_glyphs.extend(glyphs)
+
+    # 3. Noktalari / Turkce isaretleri (i, I, o, u, s, c, g) ait oldugu harfe bagla
+    lone_marks: List[InkComp] = []
+    for mk in marks:
+        best_g: Optional[Glyph] = None
+        best_score = float("inf")
+        for g in all_glyphs:
+            u_pad = 0.35 * h_ref
+            if (g.u0 - u_pad) <= mk.uc <= (g.u1 + u_pad):
+                v_gap = max(0.0, max(mk.v0 - g.v1, g.v0 - mk.v1))
+                if v_gap <= 0.95 * h_ref:
+                    sc = abs(mk.uc - g.uc) + 0.6 * v_gap
+                    if sc < best_score:
+                        best_score = sc
+                        best_g = g
+        if best_g is not None:
+            best_g.marks.append(mk)
+            best_g.recalc()
+        else:
+            # Hicbir harfe baglanmayan kucuk parca: yalnizca satir hizasindaki noktalama isareti ise tut
+            near_line = any(abs(mk.vc - mvc) <= 0.50 * h_ref for mvc in line_v_centers)
+            if near_line and (mk.area_px >= min_main_area or mk.is_dot):
+                lone_marks.append(mk)
+
+    # Eger sayfada hic ana harf yok ama sadece noktalar/kisa cizimler varsa (orn. test noktasi)
+    if not all_glyphs and marks and not rules:
+        lone_marks = [mk for mk in marks if mk.area_px >= min_dot_area]
+
+    # 4. Bagimsiz noktalama ve uzun ayirici cizgileri siradaki yerlerine ekle
+    final_items: List[Tuple[float, float, Glyph]] = []
+    for g in all_glyphs:
+        final_items.append((g.vc, g.u0, g))
+
+    for lm in lone_marks:
+        ng = Glyph(mains=[lm])
+        ng.recalc()
+        final_items.append((ng.vc, ng.u0, ng))
+
+    for rl in rules:
+        ng = Glyph(mains=[rl], is_rule=True)
+        ng.recalc()
+        final_items.append((ng.vc, ng.u0, ng))
+
+    # Satirlari ve satirdaki harfleri ust->alt, sol->sag sirala
+    # Once satir bazli gruplama icin vc'ye gore sirala, yakin vc'leri ayni satir sepetinde u0 sirala
+    final_items.sort(key=lambda it: it[0])
+    ordered_glyphs: List[Glyph] = []
+    cur_band: List[Tuple[float, float, Glyph]] = []
+    band_vc = 0.0
+
+    for item in final_items:
+        vc, u0, g = item
+        if g.is_rule:
+            if cur_band:
+                cur_band.sort(key=lambda x: (x[1], x[2].uc))
+                ordered_glyphs.extend(x[2] for x in cur_band)
+                cur_band = []
+            ordered_glyphs.append(g)
+            continue
+        if not cur_band or abs(vc - band_vc) <= 0.55 * h_ref:
+            cur_band.append(item)
+            band_vc = float(np.median([x[0] for x in cur_band]))
+        else:
+            cur_band.sort(key=lambda x: (x[1], x[2].uc))
+            ordered_glyphs.extend(x[2] for x in cur_band)
+            cur_band = [item]
+            band_vc = vc
+
+    if cur_band:
+        cur_band.sort(key=lambda x: (x[1], x[2].uc))
+        ordered_glyphs.extend(x[2] for x in cur_band)
+
+    return ordered_glyphs
+
+
+# ===================== 3. HARF İÇİ MERKEZ ÇİZGİ & VEKTÖRLEŞTİRME =====================
 def skeletonize_binary(mask: np.ndarray) -> np.ndarray:
-    # Tam yakinsayana kadar calisan saf NumPy Zhang-Suen inceltmesi (iterasyon siniri yok)
     if hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "thinning"):
         return cv2.ximgproc.thinning(mask, thinningType=cv2.ximgproc.THINNING_ZHANGSUEN)
     nz = cv2.findNonZero(mask)
@@ -435,12 +667,13 @@ def prune_skeleton_spurs(skel: np.ndarray, max_spur_len: int) -> np.ndarray:
     for _ in range(2):
         deg = cv2.filter2D(bw, cv2.CV_8U, kernel, borderType=cv2.BORDER_CONSTANT) * bw
         endpoints = np.argwhere((bw == 1) & (deg == 1))
+        consumed_juncs: Set[Tuple[int, int]] = set()
         to_remove: List[Tuple[int, int]] = []
         for er, ec in endpoints:
             r, c = int(er), int(ec)
             path = [(r, c)]
             prev = (-1, -1)
-            hit_junc = False
+            hit_junc: Optional[Tuple[int, int]] = None
             for _s in range(max_spur_len):
                 nxt = None
                 for dr, dc in neighbors:
@@ -452,12 +685,13 @@ def prune_skeleton_spurs(skel: np.ndarray, max_spur_len: int) -> np.ndarray:
                     break
                 nr, nc = nxt
                 if deg[nr, nc] >= 3:
-                    hit_junc = True
+                    hit_junc = (nr, nc)
                     break
                 path.append((nr, nc))
                 prev = (r, c)
                 r, c = nr, nc
-            if hit_junc:
+            if hit_junc is not None and hit_junc not in consumed_juncs:
+                consumed_juncs.add(hit_junc)
                 to_remove.extend(path)
         if not to_remove:
             break
@@ -467,7 +701,6 @@ def prune_skeleton_spurs(skel: np.ndarray, max_spur_len: int) -> np.ndarray:
 
 
 def trace_skeleton_to_polylines(skel: np.ndarray) -> List[np.ndarray]:
-    # Kenar bazli ve 5-adimli aci sureklilikli izleyici + tek piksellik nokta (i, İ, .) destegi
     h, w = skel.shape
     bw = (skel > 0).astype(np.uint8)
     pts = np.argwhere(bw == 1)
@@ -519,7 +752,7 @@ def trace_skeleton_to_polylines(skel: np.ndarray) -> List[np.ndarray]:
                     if sc > best_score:
                         best_score = sc
                         best_nb = nb
-                if len(adj[cur]) >= 3 and best_score < -0.20:
+                if len(adj[cur]) >= 3 and best_score < -0.15:
                     break
                 nxt = best_nb
             visited_edges.add(edge_key(cur, nxt))
@@ -528,10 +761,6 @@ def trace_skeleton_to_polylines(skel: np.ndarray) -> List[np.ndarray]:
         return [(c, r) for (r, c) in path]
 
     polylines: List[np.ndarray] = []
-    for u, nbs in adj.items():
-        if len(nbs) == 0:
-            polylines.append(np.array([[u[1], u[0]], [u[1], u[0]]], dtype=np.float32))
-
     ordered_nodes = (
         [u for u, nbs in adj.items() if len(nbs) == 1]
         + [u for u, nbs in adj.items() if len(nbs) >= 3]
@@ -566,15 +795,11 @@ def _end_tangent(pl: np.ndarray, at_end: bool, lookback: int = 5) -> np.ndarray:
     return (v / n).astype(np.float32) if n > 1e-4 else np.array([0.0, 0.0], dtype=np.float32)
 
 
-def stitch_polylines(
-    polylines: List[np.ndarray], max_gap_px: float, hard_gap_px: float = 1.5
-) -> List[np.ndarray]:
+def stitch_polylines_local(polylines: List[np.ndarray], max_gap_px: float) -> List[np.ndarray]:
     if max_gap_px <= 0.1 or len(polylines) <= 1:
         return polylines
     max_d2 = max_gap_px * max_gap_px
-    hard_d2 = hard_gap_px * hard_gap_px
-    dots = [pl for pl in polylines if is_dot_polyline(pl)]
-    work = [pl.copy() for pl in polylines if not is_dot_polyline(pl)]
+    work = [pl.copy() for pl in polylines]
     merged = True
     while merged and len(work) > 1:
         merged = False
@@ -586,26 +811,23 @@ def stitch_polylines(
             for j in range(i + 1, len(work)):
                 b = work[j]
                 b0, b1 = b[0], b[-1]
-                candidates = (
+                for pa, pb, a_end, b_end, mode in (
                     (a1, b0, True, False, 0),
                     (a1, b1, True, True, 1),
                     (a0, b0, False, False, 2),
                     (a0, b1, False, True, 3),
-                )
-                for pa, pb, a_end, b_end, mode in candidates:
+                ):
                     dx = float(pb[0] - pa[0])
                     dy = float(pb[1] - pa[1])
                     d2 = dx * dx + dy * dy
                     if d2 > best_d2:
                         continue
-                    if d2 > hard_d2:
-                        d = math.sqrt(d2)
+                    d = math.sqrt(d2)
+                    if d > 1.0:
                         gx, gy = dx / d, dy / d
                         ta = _end_tangent(a, a_end)
                         tb = _end_tangent(b, b_end)
-                        da = float(ta[0] * gx + ta[1] * gy)
-                        db = float(tb[0] * (-gx) + tb[1] * (-gy))
-                        if da < 0.45 or db < 0.45:
+                        if float(ta[0] * gx + ta[1] * gy) < 0.50 or float(tb[0] * (-gx) + tb[1] * (-gy)) < 0.50:
                             continue
                     best_d2 = d2
                     best_pair = (i, j, mode)
@@ -622,49 +844,101 @@ def stitch_polylines(
             else:
                 work[i] = np.vstack([b, a])
             merged = True
-    return work + dots
+    return work
 
 
-def smooth_and_simplify(
-    pl: np.ndarray, eps_px: float, passes: int = 0, res_scale: float = 1.0
-) -> np.ndarray:
-    if is_dot_polyline(pl):
-        return pl
-    pts = pl.astype(np.float32).copy()
-    for _ in range(passes):
-        if len(pts) < 3:
-            break
-        nxt = pts.copy()
-        nxt[1:-1] = 0.25 * pts[:-2] + 0.5 * pts[1:-1] + 0.25 * pts[2:]
-        pts = nxt
+def smooth_clamp_and_simplify(pl: np.ndarray, eps_px: float, max_shift_px: float = 0.45) -> np.ndarray:
+    orig = pl.astype(np.float32)
+    pts = orig.copy()
     closed = (
-        len(pts) >= 10
-        and float(np.hypot(pts[0, 0] - pts[-1, 0], pts[0, 1] - pts[-1, 1])) <= 3.0 * res_scale
+        len(pts) >= 8
+        and float(np.hypot(pts[0, 0] - pts[-1, 0], pts[0, 1] - pts[-1, 1])) <= 2.5
     )
-    approx = cv2.approxPolyDP(pts.reshape(-1, 1, 2), max(0.05, eps_px), closed).reshape(-1, 2)
+    # 1 gecis yumusatma + maksimum +-0.45px kayma siniri (merdiven titremesi gider, keskin kose bozulmaz)
+    if len(pts) >= 3:
+        nxt = pts.copy()
+        if closed and len(pts) >= 4:
+            nxt[1:-1] = 0.25 * pts[:-2] + 0.5 * pts[1:-1] + 0.25 * pts[2:]
+            nxt[0] = 0.25 * pts[-2] + 0.5 * pts[0] + 0.25 * pts[1]
+            nxt[-1] = nxt[0]
+        else:
+            nxt[1:-1] = 0.25 * pts[:-2] + 0.5 * pts[1:-1] + 0.25 * pts[2:]
+        delta = np.clip(nxt - orig, -max_shift_px, max_shift_px)
+        pts = orig + delta
+
+    approx = cv2.approxPolyDP(pts.reshape(-1, 1, 2), max(0.08, eps_px), closed).reshape(-1, 2)
+    if len(approx) < 2:
+        return pts
     if closed and len(approx) >= 3:
         approx = np.vstack([approx, approx[0:1]])
     return approx
 
 
-def order_polylines_nearest(polylines: List[np.ndarray], start_xy: Tuple[float, float]) -> List[np.ndarray]:
-    if len(polylines) <= 1:
-        return polylines
-    remaining = list(polylines)
+def vectorize_component(
+    c: InkComp,
+    px_per_mm: float,
+    stitch_mm: float,
+    simplify_mm: float,
+    min_stroke_mm: float,
+) -> List[np.ndarray]:
+    if c.is_dot:
+        # Noktayi karman corman inceltmeden dogrudan merkez koordinatina birak
+        ys, xs = np.nonzero(c.sub_mask)
+        if xs.size == 0:
+            return []
+        cx = float(c.x) + float(np.mean(xs))
+        cy = float(c.y) + float(np.mean(ys))
+        return [np.array([[cx, cy], [cx, cy]], dtype=np.float32)]
+
+    pad = 2
+    roi = np.pad(c.sub_mask, pad, mode="constant", constant_values=0)
+    ox = float(c.x - pad)
+    oy = float(c.y - pad)
+
+    skel = skeletonize_binary(roi)
+    # Gercek cizgi kalinligina orantili kisa kenar sacaklarini buda (gercek T/k kollarini korur)
+    max_spur = min(int(round(1.5 * px_per_mm)), max(2, int(round(1.6 * c.max_r_px))))
+    skel = prune_skeleton_spurs(skel, max_spur)
+
+    raw_polys = trace_skeleton_to_polylines(skel)
+    if not raw_polys:
+        return []
+
+    stitched = stitch_polylines_local(raw_polys, stitch_mm * px_per_mm)
+    min_len_px = min_stroke_mm * px_per_mm
+    eps_px = simplify_mm * px_per_mm
+
+    out: List[np.ndarray] = []
+    for pl in stitched:
+        if polyline_length_px(pl) < min_len_px:
+            continue
+        sp = smooth_clamp_and_simplify(pl, eps_px, max_shift_px=0.45)
+        if len(sp) >= 2:
+            sp = sp + np.array([ox, oy], dtype=np.float32)
+            out.append(sp)
+    return out
+
+
+def order_strokes_inside_glyph(
+    strokes: List[np.ndarray], start_xy: Tuple[float, float]
+) -> List[np.ndarray]:
+    if len(strokes) <= 1:
+        return strokes
+    rem = list(strokes)
     ordered: List[np.ndarray] = []
     cx, cy = start_xy
-    while remaining:
+    while rem:
         best_i = 0
         best_rev = False
         best_d2 = float("inf")
-        for i, pl in enumerate(remaining):
+        for i, pl in enumerate(rem):
             d0 = float((pl[0, 0] - cx) ** 2 + (pl[0, 1] - cy) ** 2)
             if d0 < best_d2:
                 best_d2, best_i, best_rev = d0, i, False
             d1 = float((pl[-1, 0] - cx) ** 2 + (pl[-1, 1] - cy) ** 2)
             if d1 < best_d2:
                 best_d2, best_i, best_rev = d1, i, True
-        chosen = remaining.pop(best_i)
+        chosen = rem.pop(best_i)
         if best_rev:
             chosen = chosen[::-1]
         ordered.append(chosen)
@@ -672,7 +946,46 @@ def order_polylines_nearest(polylines: List[np.ndarray], start_xy: Tuple[float, 
     return ordered
 
 
-def encode_jpg(img: np.ndarray, quality: int = 90) -> bytes:
+def vectorize_ordered_glyphs(
+    glyphs: List[Glyph],
+    px_per_mm: float,
+    text_dir: str,
+    stitch_mm: float,
+    simplify_mm: float,
+    min_stroke_mm: float,
+    start_pen_px: Tuple[float, float],
+) -> List[Tuple[Glyph, List[np.ndarray]]]:
+    """
+    Her harfi kendi icinde tam olarak bitirip siradaki harfe gecer.
+    Her harfin once ana govdesi, hemen ardindan varsa noktasi/isareti cizilir.
+    """
+    results: List[Tuple[Glyph, List[np.ndarray]]] = []
+    cur_pen = start_pen_px
+
+    for g in glyphs:
+        main_strokes: List[np.ndarray] = []
+        for mc in g.mains:
+            main_strokes.extend(vectorize_component(mc, px_per_mm, stitch_mm, simplify_mm, min_stroke_mm))
+        mark_strokes: List[np.ndarray] = []
+        for mk in g.marks:
+            mark_strokes.extend(vectorize_component(mk, px_per_mm, stitch_mm, simplify_mm, min_stroke_mm))
+
+        if not main_strokes and not mark_strokes:
+            continue
+
+        # Harfin ilk vurusunu okuma yonunde ust-sol uctan veya kalemin yakin ucundan baslat
+        ordered_main = order_strokes_inside_glyph(main_strokes, cur_pen) if main_strokes else []
+        if ordered_main:
+            cur_pen = (float(ordered_main[-1][-1, 0]), float(ordered_main[-1][-1, 1]))
+        ordered_marks = order_strokes_inside_glyph(mark_strokes, cur_pen) if mark_strokes else []
+        if ordered_marks:
+            cur_pen = (float(ordered_marks[-1][-1, 0]), float(ordered_marks[-1][-1, 1]))
+
+        results.append((g, ordered_main + ordered_marks))
+    return results
+
+
+def encode_jpg(img: np.ndarray, quality: int = 88) -> bytes:
     ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
     return buf.tobytes() if ok else b""
 
@@ -684,7 +997,7 @@ class PlotterState:
         self.queue: deque[str] = deque()
         self.queue_epoch: int = 1
 
-        self.px_per_mm: float = round(clamp_f(PX_PER_MM, 4.0, 10.0), 1)
+        self.px_per_mm: float = round(clamp_f(PX_PER_MM, 4.0, 8.0), 1)
         self.orientation: str = os.getenv("A5_ORIENTATION", "portrait")
         self.a5_w: float = 148.0 if self.orientation == "portrait" else 210.0
         self.a5_h: float = 210.0 if self.orientation == "portrait" else 148.0
@@ -693,28 +1006,26 @@ class PlotterState:
         self.bed_origin_x: float = round((BED_SIZE_MM - self.a5_w) * 0.5, 1)
         self.bed_origin_y: float = round((BED_SIZE_MM - self.a5_h) * 0.5, 1)
 
-        # Görüntü işleme ayarları (piksel değerleri 4.0 px/mm referans ölçeğindedir, otomatik ölçeklenir)
-        self.detection_mode: str = os.getenv("DETECTION_MODE", "diff")
-        self.ink_high: int = int(os.getenv("INK_HIGH", "16"))
-        self.ink_low_ratio: float = float(os.getenv("INK_LOW_RATIO", "0.55"))
-        self.shadow_kernel: int = int(os.getenv("SHADOW_KERNEL", "31"))
-        self.border_margin_px: int = int(os.getenv("BORDER_MARGIN_PX", "16"))
-        self.bridge_px: int = int(os.getenv("BRIDGE_PX", "1"))
-        self.spur_len: int = int(os.getenv("SPUR_LEN", "0"))
-        self.stitch_mm: float = float(os.getenv("STITCH_MM", "0.0"))
-        self.simplify_mm: float = float(os.getenv("SIMPLIFY_MM", "0.05"))
-        self.smooth_passes: int = int(os.getenv("SMOOTH_PASSES", "0"))
-        self.min_stroke_mm: float = float(os.getenv("MIN_STROKE_MM", "0.3"))
-        self.min_area: int = int(os.getenv("MIN_AREA", "4"))
-        self.skin_filter: bool = True
-        self.shadow_suppress: bool = True
+        # Guvenli varsayilan: "manual" (sen onaylamadan yazici tek adim atmaz)
+        self.run_mode: str = os.getenv("RUN_MODE", "manual")  # "manual" | "auto_new"
+        self.text_dir: str = os.getenv("TEXT_DIR", "lr")      # "lr" | "tb_rl" | "tb_lr" | "rl"
 
-        # Kalem / yabancı nesne / kararlılık kilidi
-        self.object_filter: bool = True
-        self.obj_diff_thresh: int = int(os.getenv("OBJ_DIFF_THRESH", "26"))
-        self.obj_thick_r: float = float(os.getenv("OBJ_THICK_R", "10.0"))
-        self.obj_min_core_px: int = int(os.getenv("OBJ_MIN_CORE_PX", "400"))
-        self.confirm_frames: int = int(os.getenv("CONFIRM_FRAMES", "2"))
+        # Sauvola & Harf Sekillendirme Ayarlari (tamami fiziksel mm birimindedir!)
+        self.sauvola_win_mm: float = float(os.getenv("SAUVOLA_WIN_MM", "8.0"))
+        self.sauvola_k: float = float(os.getenv("SAUVOLA_K", "0.14"))
+        self.min_contrast: int = int(os.getenv("MIN_CONTRAST", "18"))
+        self.border_margin_mm: float = float(os.getenv("BORDER_MARGIN_MM", "4.0"))
+        self.min_area_mm2: float = float(os.getenv("MIN_AREA_MM2", "0.35"))
+        self.min_dot_mm2: float = float(os.getenv("MIN_DOT_MM2", "0.15"))
+        self.max_stroke_r_mm: float = float(os.getenv("MAX_STROKE_R_MM", "3.5"))
+        self.stitch_mm: float = float(os.getenv("STITCH_MM", "0.6"))
+        self.simplify_mm: float = float(os.getenv("SIMPLIFY_MM", "0.12"))
+        self.min_stroke_mm: float = float(os.getenv("MIN_STROKE_MM", "0.8"))
+        self.match_tol_mm: float = float(os.getenv("MATCH_TOL_MM", "2.5"))
+        self.confirm_frames: int = int(os.getenv("CONFIRM_FRAMES", "3"))
+        self.skin_filter: bool = True
+        self.show_boxes: bool = True
+        self.show_travel: bool = True
 
         # Z yüksekliği ve Marlin probe offset
         self.z_down_mm: float = round(clamp_f(float(os.getenv("Z_DOWN_MM", "0.2")), Z_MIN_HARD, Z_MAX_HARD - 1.0), 2)
@@ -722,44 +1033,39 @@ class PlotterState:
         self.probe_z_offset: Optional[float] = None
         self.last_marlin_msg: str = ""
 
-        # Kamera / kuyruk sayaçları
+        # Takip & referans maskeleri (piksel farki degil, dogrulanmis murekkep maskesi)
         self.started_at: float = time.time()
         self.last_frame_at: float = 0.0
         self.last_poll_at: float = 0.0
-        self.last_status: str = "BEKLENIYOR"
+        self.last_status: str = "HAZIR_MANUEL"
         self.paper_mode: str = "YOK"
-        self.last_obj_info: Dict[str, Any] = {}
 
         self.manual_corners_norm: Optional[np.ndarray] = None
         self.locked_corners: Optional[np.ndarray] = None
         self.last_raw_img: Optional[np.ndarray] = None
-
-        self.baseline_flat_bgr: Optional[np.ndarray] = None
-        self.baseline_bg_gray: Optional[np.ndarray] = None
-        self.baseline_lab: Optional[np.ndarray] = None
         self.prev_gray: Optional[np.ndarray] = None
-        self.committed_mask: np.ndarray = np.zeros((self.warp_h, self.warp_w), dtype=np.uint8)
-        self.pending_ink_mask: Optional[np.ndarray] = None
+        self.drawn_ink_mask: np.ndarray = np.zeros((self.warp_h, self.warp_w), dtype=np.uint8)
+        self.pending_cand_mask: Optional[np.ndarray] = None
         self.pending_count: int = 0
+        self.has_baseline: bool = False
         self.last_pen_px: Tuple[float, float] = (0.0, float(self.warp_h))
 
         self.frames_received: int = 0
         self.frames_skipped: int = 0
+        self.total_glyphs: int = 0
         self.total_strokes: int = 0
         self.total_lines_queued: int = 0
         self.total_lines_pulled: int = 0
+        self.last_preview_glyphs: int = 0
         self.last_preview_strokes: int = 0
         self.last_preview_lines: int = 0
         self.last_gcode_preview: str = ""
 
         self.debug_raw_jpg: bytes = b""
         self.debug_warped_jpg: bytes = b""
-        self.debug_flat_jpg: bytes = b""
-        self.debug_ink_jpg: bytes = b""
-        self.debug_ink_clean_jpg: bytes = b""
-
-    def _res_scale(self) -> float:
-        return self.px_per_mm / 4.0
+        self.debug_ink_bin_jpg: bytes = b""
+        self.debug_path_jpg: bytes = b""
+        self.debug_clean_jpg: bytes = b""
 
     def _apply_orientation_unlocked(self, orient: str) -> None:
         self.orientation = "landscape" if orient == "landscape" else "portrait"
@@ -769,19 +1075,16 @@ class PlotterState:
         self.warp_h = int(round(self.a5_h * self.px_per_mm))
         self.bed_origin_x = round((BED_SIZE_MM - self.a5_w) * 0.5, 1)
         self.bed_origin_y = round((BED_SIZE_MM - self.a5_h) * 0.5, 1)
-        self._clear_baseline_unlocked()
+        self._clear_drawn_unlocked()
         self.locked_corners = None
 
-    def _clear_baseline_unlocked(self) -> None:
-        self.baseline_flat_bgr = None
-        self.baseline_bg_gray = None
-        self.baseline_lab = None
-        self.prev_gray = None
-        self.committed_mask = np.zeros((self.warp_h, self.warp_w), dtype=np.uint8)
-        self.pending_ink_mask = None
+    def _clear_drawn_unlocked(self) -> None:
+        self.drawn_ink_mask = np.zeros((self.warp_h, self.warp_w), dtype=np.uint8)
+        self.pending_cand_mask = None
         self.pending_count = 0
+        self.prev_gray = None
+        self.has_baseline = False
         self.last_pen_px = (0.0, float(self.warp_h))
-        self.last_obj_info = {}
 
     def _enqueue_lines_unlocked(self, lines: List[str]) -> int:
         added = 0
@@ -814,7 +1117,7 @@ class PlotterState:
         ym = clamp_f(self.bed_origin_y + ny * self.a5_h, BED_MIN_MM, BED_MAX_MM)
         return xm, ym
 
-    def build_gcode(self, ordered: List[np.ndarray]) -> List[str]:
+    def build_gcode(self, glyph_strokes: List[Tuple[Glyph, List[np.ndarray]]]) -> List[str]:
         lines: List[str] = []
         pen_down = False
         last_f = -1
@@ -831,124 +1134,151 @@ class PlotterState:
                 lines.append(f"{cmd} Z{z_val:.2f}")
             pen_down = is_draw
 
-        for pl in ordered:
-            if is_dot_polyline(pl):
-                xm, ym = self.px_to_bed_mm(float(pl[0, 0]), float(pl[0, 1]))
-                if pen_down or not lines:
+        for _g, strokes in glyph_strokes:
+            for pl in strokes:
+                if is_dot_polyline(pl):
+                    xm, ym = self.px_to_bed_mm(float(pl[0, 0]), float(pl[0, 1]))
+                    if pen_down or not lines:
+                        emit_z(self.z_up_mm, False)
+                    if last_f != RAPID_FEED:
+                        lines.append(f"G0 X{xm:.2f} Y{ym:.2f} F{RAPID_FEED}")
+                        last_f = RAPID_FEED
+                    else:
+                        lines.append(f"G0 X{xm:.2f} Y{ym:.2f}")
+                    emit_z(self.z_down_mm, True)
                     emit_z(self.z_up_mm, False)
-                if last_f != RAPID_FEED:
-                    lines.append(f"G0 X{xm:.2f} Y{ym:.2f} F{RAPID_FEED}")
-                    last_f = RAPID_FEED
-                else:
-                    lines.append(f"G0 X{xm:.2f} Y{ym:.2f}")
-                emit_z(self.z_down_mm, True)
-                emit_z(self.z_up_mm, False)
-                last_x, last_y = xm, ym
-                continue
+                    last_x, last_y = xm, ym
+                    continue
 
-            pts_mm: List[Tuple[float, float]] = []
-            for pt in pl:
-                xm, ym = self.px_to_bed_mm(float(pt[0]), float(pt[1]))
-                if not pts_mm or ((xm - pts_mm[-1][0]) ** 2 + (ym - pts_mm[-1][1]) ** 2) >= (0.05 ** 2):
-                    pts_mm.append((xm, ym))
-            if len(pts_mm) < 2:
-                continue
+                pts_mm: List[Tuple[float, float]] = []
+                for pt in pl:
+                    xm, ym = self.px_to_bed_mm(float(pt[0]), float(pt[1]))
+                    if not pts_mm or ((xm - pts_mm[-1][0]) ** 2 + (ym - pts_mm[-1][1]) ** 2) >= (0.08 ** 2):
+                        pts_mm.append((xm, ym))
+                if len(pts_mm) < 2:
+                    continue
 
-            sx, sy = pts_mm[0]
-            if pen_down and math.hypot(sx - last_x, sy - last_y) <= 0.25:
-                pass
-            else:
-                if pen_down or not lines:
-                    emit_z(self.z_up_mm, False)
-                if last_f != RAPID_FEED:
-                    lines.append(f"G0 X{sx:.2f} Y{sy:.2f} F{RAPID_FEED}")
-                    last_f = RAPID_FEED
+                sx, sy = pts_mm[0]
+                if pen_down and math.hypot(sx - last_x, sy - last_y) <= 0.30:
+                    pass
                 else:
-                    lines.append(f"G0 X{sx:.2f} Y{sy:.2f}")
-                emit_z(self.z_down_mm, True)
+                    if pen_down or not lines:
+                        emit_z(self.z_up_mm, False)
+                    if last_f != RAPID_FEED:
+                        lines.append(f"G0 X{sx:.2f} Y{sy:.2f} F{RAPID_FEED}")
+                        last_f = RAPID_FEED
+                    else:
+                        lines.append(f"G0 X{sx:.2f} Y{sy:.2f}")
+                    emit_z(self.z_down_mm, True)
 
-            for xm, ym in pts_mm[1:]:
-                if last_f != DRAW_FEED:
-                    lines.append(f"G1 X{xm:.2f} Y{ym:.2f} F{DRAW_FEED}")
-                    last_f = DRAW_FEED
-                else:
-                    lines.append(f"G1 X{xm:.2f} Y{ym:.2f}")
-            last_x, last_y = pts_mm[-1]
+                for xm, ym in pts_mm[1:]:
+                    if last_f != DRAW_FEED:
+                        lines.append(f"G1 X{xm:.2f} Y{ym:.2f} F{DRAW_FEED}")
+                        last_f = DRAW_FEED
+                    else:
+                        lines.append(f"G1 X{xm:.2f} Y{ym:.2f}")
+                last_x, last_y = pts_mm[-1]
 
         if pen_down:
             emit_z(self.z_up_mm, False)
         return lines
 
-    def _build_ink_preview(
+    def _draw_dashed_line(
+        self, img: np.ndarray, p1: Tuple[int, int], p2: Tuple[int, int], color: Tuple[int, int, int]
+    ) -> None:
+        dist = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+        if dist < 6.0:
+            return
+        step = 10.0
+        n = int(dist / step)
+        for i in range(0, n, 2):
+            t0 = i / max(1, n)
+            t1 = min(1.0, (i + 1) / max(1, n))
+            a = (int(p1[0] + (p2[0] - p1[0]) * t0), int(p1[1] + (p2[1] - p1[1]) * t0))
+            b = (int(p1[0] + (p2[0] - p1[0]) * t1), int(p1[1] + (p2[1] - p1[1]) * t1))
+            cv2.line(img, a, b, color, 1, cv2.LINE_AA)
+
+    def _build_previews(
         self,
-        flat_gray: np.ndarray,
-        polylines: List[np.ndarray],
-        obj_mask: Optional[np.ndarray] = None,
+        gray: np.ndarray,
+        clean_mask: np.ndarray,
+        obj_mask: np.ndarray,
+        glyph_strokes: List[Tuple[Glyph, List[np.ndarray]]],
         pending_mask: Optional[np.ndarray] = None,
         banner: str = "",
-    ) -> Tuple[bytes, bytes]:
-        rs = self._res_scale()
-        m = min(int(round(self.border_margin_px * rs)), self.warp_h // 4, self.warp_w // 4)
+    ) -> Tuple[bytes, bytes, bytes]:
+        m = min(int(round(self.border_margin_mm * self.px_per_mm)), self.warp_h // 4, self.warp_w // 4)
+        rs = self.px_per_mm / 4.0
         lw = max(2, int(round(1.4 * rs)))
         rad = max(2, int(round(2.0 * rs)))
 
-        vis = cv2.cvtColor(flat_gray, cv2.COLOR_GRAY2BGR)
-        vis = (vis.astype(np.float32) * 0.88).astype(np.uint8)
-        if self.committed_mask.shape == flat_gray.shape:
-            cm = self.committed_mask > 0
-            vis[cm] = (vis[cm].astype(np.float32) * 0.80 + np.array([56, 30, 0])).astype(np.uint8)
-        if pending_mask is not None and pending_mask.shape == flat_gray.shape:
-            pm = pending_mask > 0
-            vis[pm] = (vis[pm].astype(np.float32) * 0.45 + np.array([0, 140, 210])).astype(np.uint8)
-        if obj_mask is not None and obj_mask.shape == flat_gray.shape:
-            om = obj_mask > 0
-            vis[om] = (vis[om].astype(np.float32) * 0.35 + np.array([25, 25, 220])).astype(np.uint8)
+        # Panel 2: Temiz Sauvola Ikili Maskesi (siyah murekkep / beyaz kagit, kirmizi = el/nesne)
+        bin_vis = np.full((self.warp_h, self.warp_w, 3), 250, dtype=np.uint8)
+        bin_vis[clean_mask > 0] = (20, 20, 25)
+        if obj_mask is not None and np.any(obj_mask):
+            bin_vis[obj_mask > 0] = (40, 40, 220)
+        cv2.rectangle(bin_vis, (m, m), (self.warp_w - 1 - m, self.warp_h - 1 - m), (0, 180, 230), 1)
 
-        cv2.rectangle(vis, (m, m), (self.warp_w - 1 - m, self.warp_h - 1 - m), (0, 200, 255), max(1, int(round(rs * 0.8))))
-        for pl in polylines:
-            if is_dot_polyline(pl):
-                cv2.circle(vis, (int(round(pl[0, 0])), int(round(pl[0, 1]))), rad + 1, (0, 235, 65), -1)
-            else:
-                pts_i = np.round(pl).astype(np.int32).reshape(-1, 1, 2)
-                cv2.polylines(vis, [pts_i], False, (0, 235, 65), lw, cv2.LINE_AA)
-                cv2.circle(vis, (int(round(pl[0, 0])), int(round(pl[0, 1]))), rad, (0, 0, 255), -1)
+        # Panel 3a: Detayli (Numarali harf kutulari + yesil merkez cizgi + kesikli gecis)
+        vis = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+        vis = (vis.astype(np.float32) * 0.72 + 70.0).astype(np.uint8)
+        if self.drawn_ink_mask.shape == gray.shape and np.any(self.drawn_ink_mask):
+            vis[self.drawn_ink_mask > 0] = (
+                vis[self.drawn_ink_mask > 0].astype(np.float32) * 0.65 + np.array([75, 45, 5])
+            ).astype(np.uint8)
+        if pending_mask is not None and pending_mask.shape == gray.shape and np.any(pending_mask):
+            vis[pending_mask > 0] = (0, 150, 255)
+        if obj_mask is not None and np.any(obj_mask):
+            vis[obj_mask > 0] = (30, 30, 230)
+        cv2.rectangle(vis, (m, m), (self.warp_w - 1 - m, self.warp_h - 1 - m), (0, 200, 255), 1)
+
+        # Panel 3b: Sadece G-code (beyaz sayfa ustunde saf cizim yolu)
+        clean = np.full((self.warp_h, self.warp_w, 3), 250, dtype=np.uint8)
+        cv2.rectangle(clean, (m, m), (self.warp_w - 1 - m, self.warp_h - 1 - m), (210, 210, 210), 1)
+
+        prev_end: Optional[Tuple[int, int]] = None
+        for idx, (g, strokes) in enumerate(glyph_strokes, start=1):
+            if self.show_boxes:
+                x0, y0, x1, y1 = g.px_bbox()
+                cv2.rectangle(vis, (x0 - 2, y0 - 2), (x1 + 2, y1 + 2), (160, 140, 255), 1)
+                cv2.rectangle(clean, (x0 - 2, y0 - 2), (x1 + 2, y1 + 2), (215, 225, 240), 1)
+                ty = max(14, y0 - 4)
+                tx = max(2, x0)
+                cv2.putText(vis, str(idx), (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.36 * rs, (255, 80, 30), 1, cv2.LINE_AA)
+                cv2.putText(clean, str(idx), (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.36 * rs, (160, 90, 40), 1, cv2.LINE_AA)
+
+            for pl in strokes:
+                s_pt = (int(round(pl[0, 0])), int(round(pl[0, 1])))
+                e_pt = (int(round(pl[-1, 0])), int(round(pl[-1, 1])))
+                if self.show_travel and prev_end is not None:
+                    self._draw_dashed_line(vis, prev_end, s_pt, (0, 140, 255))
+                    self._draw_dashed_line(clean, prev_end, s_pt, (200, 180, 150))
+                if is_dot_polyline(pl):
+                    cv2.circle(vis, s_pt, rad + 1, (0, 210, 40), -1)
+                    cv2.circle(clean, s_pt, rad + 1, (15, 95, 45), -1)
+                else:
+                    pts_i = np.round(pl).astype(np.int32).reshape(-1, 1, 2)
+                    cv2.polylines(vis, [pts_i], False, (0, 215, 50), lw, cv2.LINE_AA)
+                    cv2.circle(vis, s_pt, rad, (0, 0, 235), -1)
+                    cv2.polylines(clean, [pts_i], False, (15, 95, 45), lw, cv2.LINE_AA)
+                    cv2.circle(clean, s_pt, rad, (0, 0, 210), -1)
+                prev_end = e_pt
+
         if banner:
-            bar_h = int(round(30 * rs))
-            cv2.rectangle(vis, (0, 0), (self.warp_w, bar_h), (15, 15, 20), -1)
+            bar_h = int(round(28 * rs))
+            cv2.rectangle(vis, (0, 0), (self.warp_w, bar_h), (18, 18, 24), -1)
             cv2.putText(
                 vis,
                 banner[:64],
-                (int(round(10 * rs)), int(round(21 * rs))),
+                (int(round(10 * rs)), int(round(20 * rs))),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.55 * rs,
-                (80, 220, 255),
-                max(2, int(round(1.5 * rs))),
+                0.52 * rs,
+                (90, 225, 255),
+                max(1, int(round(1.4 * rs))),
                 cv2.LINE_AA,
             )
 
-        clean = np.full((self.warp_h, self.warp_w, 3), 248, dtype=np.uint8)
-        cv2.rectangle(clean, (m, m), (self.warp_w - 1 - m, self.warp_h - 1 - m), (205, 205, 205), 1)
-        for pl in polylines:
-            if is_dot_polyline(pl):
-                cv2.circle(clean, (int(round(pl[0, 0])), int(round(pl[0, 1]))), rad + 1, (18, 95, 45), -1)
-            else:
-                pts_i = np.round(pl).astype(np.int32).reshape(-1, 1, 2)
-                cv2.polylines(clean, [pts_i], False, (18, 95, 45), lw, cv2.LINE_AA)
-                cv2.circle(clean, (int(round(pl[0, 0])), int(round(pl[0, 1]))), rad, (0, 0, 220), -1)
-        if not polylines and banner:
-            bar_h = int(round(30 * rs))
-            cv2.rectangle(clean, (0, 0), (self.warp_w, bar_h), (25, 25, 30), -1)
-            cv2.putText(
-                clean,
-                banner[:64],
-                (int(round(10 * rs)), int(round(21 * rs))),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.55 * rs,
-                (100, 220, 255),
-                max(2, int(round(1.5 * rs))),
-                cv2.LINE_AA,
-            )
-        return encode_jpg(vis, 90), encode_jpg(clean, 90)
+        return encode_jpg(bin_vis, 88), encode_jpg(vis, 90), encode_jpg(clean, 90)
 
     def _get_corners_unlocked(self, img: np.ndarray) -> np.ndarray:
         h, w = img.shape[:2]
@@ -970,352 +1300,309 @@ class PlotterState:
         return np.array([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]], dtype=np.float32)
 
     def _run_pipeline_unlocked(
-        self, img: np.ndarray, force: bool, enqueue: bool, save_as_last: bool
+        self, img: np.ndarray, enqueue: bool, ignore_drawn: bool, save_as_last: bool, is_live_auto: bool
     ) -> Dict[str, Any]:
         if save_as_last:
             self.last_raw_img = img.copy()
             self.frames_received += 1
             self.last_frame_at = time.time()
-            self.debug_raw_jpg = encode_jpg(img, 86)
-
-        rs = self._res_scale()
-        margin_eff = min(int(round(self.border_margin_px * rs)), self.warp_h // 4, self.warp_w // 4)
-        shadow_k_eff = int(round(self.shadow_kernel * rs)) | 1
-        bridge_eff = (int(round(self.bridge_px * rs)) | 1) if self.bridge_px >= 3 else 1
-        spur_eff = int(round(self.spur_len * rs))
-        min_area_eff = max(2, int(round(self.min_area * rs * rs)))
-        obj_thick_eff = self.obj_thick_r * rs
-        obj_core_eff = max(80, int(round(self.obj_min_core_px * rs * rs)))
-        k_sh = max(5, int(round(7 * rs)) | 1)
-        k_pend = max(3, int(round(3 * rs)) | 1)
-        k_comm = max(3, int(round(3 * rs)) | 1)
-        tiny_area_eff = int(round(28 * rs * rs))
-        min_seed_eff = max(2, int(round(2 * rs * rs)))
+            self.debug_raw_jpg = encode_jpg(img, 84)
 
         corners = self._get_corners_unlocked(img)
         warped = warp_paper(img, corners, self.warp_w, self.warp_h)
-        self.debug_warped_jpg = encode_jpg(warped, 88)
-
+        self.debug_warped_jpg = encode_jpg(warped, 86)
         gray = cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY)
-        lab = cv2.cvtColor(warped, cv2.COLOR_BGR2LAB)
-        flat_bgr, flat_gray, bg_gray = compute_shadow_free_bgr(warped, shadow_k_eff)
-        self.debug_flat_jpg = encode_jpg(flat_gray, 90)
 
-        if self.committed_mask.shape != gray.shape:
-            self.committed_mask = np.zeros(gray.shape, dtype=np.uint8)
-            self.pending_ink_mask = None
-            self.pending_count = 0
+        if self.drawn_ink_mask.shape != gray.shape:
+            self._clear_drawn_unlocked()
 
-        # El filtresi
-        if not force and self.skin_filter:
-            skin_ratio = compute_skin_ratio(warped, margin_eff, res_scale=rs)
-            if skin_ratio > 0.025:
+        m = min(int(round(self.border_margin_mm * self.px_per_mm)), self.warp_h // 4, self.warp_w // 4)
+
+        # 1. Sauvola yerel adaptif esikleme + parca bazli yabanci nesne ayirma
+        clean_mask, obj_mask, comps, has_obj = extract_ink_components(
+            gray=gray,
+            px_per_mm=self.px_per_mm,
+            win_mm=self.sauvola_win_mm,
+            sauvola_k=self.sauvola_k,
+            min_contrast=self.min_contrast,
+            border_margin_mm=self.border_margin_mm,
+            min_dot_mm2=self.min_dot_mm2,
+            max_stroke_r_mm=self.max_stroke_r_mm,
+        )
+
+        # Canli otomatik modda guvenlik kapilari
+        if is_live_auto:
+            if self.skin_filter:
+                sr = compute_skin_ratio(warped, m)
+                if sr > 0.015:
+                    self.prev_gray = gray
+                    self.pending_cand_mask = None
+                    self.pending_count = 0
+                    self.frames_skipped += 1
+                    self.last_status = "BEKLE_EL"
+                    self.debug_ink_bin_jpg, self.debug_path_jpg, self.debug_clean_jpg = self._build_previews(
+                        gray, clean_mask, obj_mask, [], banner=f"EL ALGILANDI ({sr*100:.1f}%) - BEKLENIYOR"
+                    )
+                    return {"status": self.last_status, "skin_ratio": round(sr, 4), "queue_len": len(self.queue)}
+
+            if has_obj:
                 self.prev_gray = gray
-                self.pending_ink_mask = None
+                self.pending_cand_mask = None
                 self.pending_count = 0
                 self.frames_skipped += 1
-                self.last_preview_strokes = 0
-                self.last_preview_lines = 0
-                self.last_status = "ATLANDI_EL"
-                self.debug_ink_jpg, self.debug_ink_clean_jpg = self._build_ink_preview(
-                    flat_gray, [], banner=f"ATLANDI_EL ({skin_ratio*100:.1f}%)"
+                self.last_status = "BEKLE_NESNE"
+                self.debug_ink_bin_jpg, self.debug_path_jpg, self.debug_clean_jpg = self._build_previews(
+                    gray, clean_mask, obj_mask, [], banner="KALEM/NESNE ALGILANDI - BEKLENIYOR"
                 )
-                return {"status": self.last_status, "skin_ratio": round(skin_ratio, 4), "queue_len": len(self.queue)}
+                return {"status": self.last_status, "queue_len": len(self.queue)}
 
-        # Referans modu ("diff") için ilk temiz kare
-        if self.detection_mode == "diff" and (
-            self.baseline_flat_bgr is None
-            or self.baseline_lab is None
-            or self.baseline_flat_bgr.shape != flat_bgr.shape
-            or self.baseline_lab.shape != lab.shape
-        ):
-            self.baseline_flat_bgr = flat_bgr.copy()
-            self.baseline_bg_gray = bg_gray.copy()
-            self.baseline_lab = lab.copy()
-            self.prev_gray = gray.copy()
-            self.committed_mask = np.zeros(flat_gray.shape, dtype=np.uint8)
-            self.pending_ink_mask = None
-            self.pending_count = 0
-            self.last_preview_strokes = 0
-            self.last_preview_lines = 0
-            self.debug_ink_jpg, self.debug_ink_clean_jpg = self._build_ink_preview(
-                flat_gray, [], banner="REFERANS KAYDEDILDI"
-            )
-            self.last_status = "REFERANS_KAYDEDILDI"
-            return {"status": self.last_status, "paper_mode": self.paper_mode, "queue_len": len(self.queue)}
+            if self.prev_gray is not None and self.prev_gray.shape == gray.shape:
+                g_in = gray[m:self.warp_h - m, m:self.warp_w - m]
+                p_in = self.prev_gray[m:self.warp_h - m, m:self.warp_w - m]
+                motion_ratio = float(np.count_nonzero(cv2.absdiff(g_in, p_in) > 18)) / float(max(1, g_in.size))
+                self.prev_gray = gray
+                if motion_ratio > 0.02:
+                    self.pending_cand_mask = None
+                    self.pending_count = 0
+                    self.frames_skipped += 1
+                    self.last_status = "BEKLE_HAREKET"
+                    self.debug_ink_bin_jpg, self.debug_path_jpg, self.debug_clean_jpg = self._build_previews(
+                        gray, clean_mask, obj_mask, [], banner=f"HAREKET ({motion_ratio*100:.1f}%) - BEKLENIYOR"
+                    )
+                    return {"status": self.last_status, "motion_ratio": round(motion_ratio, 4), "queue_len": len(self.queue)}
+            else:
+                self.prev_gray = gray
 
-        # Hareket kontrolü (canlı "diff" modunda)
-        if not force and self.detection_mode == "diff" and self.prev_gray is not None and self.prev_gray.shape == gray.shape:
-            g_in = gray[margin_eff:self.warp_h - margin_eff, margin_eff:self.warp_w - margin_eff]
-            p_in = self.prev_gray[margin_eff:self.warp_h - margin_eff, margin_eff:self.warp_w - margin_eff]
-            motion_ratio = float(np.count_nonzero(cv2.absdiff(g_in, p_in) > 22)) / float(max(1, g_in.size))
-            self.prev_gray = gray.copy()
-            if motion_ratio > 0.025:
-                self.pending_ink_mask = None
+            # Ilk temiz referans kaydi (mevcut yazi varsa "zaten kagitta" olarak isaretle)
+            if not self.has_baseline:
+                self.drawn_ink_mask = clean_mask.copy()
+                self.has_baseline = True
+                self.pending_cand_mask = None
                 self.pending_count = 0
-                self.frames_skipped += 1
+                self.last_preview_glyphs = 0
                 self.last_preview_strokes = 0
                 self.last_preview_lines = 0
-                self.last_status = "ATLANDI_HAREKET"
-                self.debug_ink_jpg, self.debug_ink_clean_jpg = self._build_ink_preview(
-                    flat_gray, [], banner=f"ATLANDI_HAREKET ({motion_ratio*100:.1f}%)"
+                self.last_status = "REFERANS_KAYDEDILDI"
+                self.debug_ink_bin_jpg, self.debug_path_jpg, self.debug_clean_jpg = self._build_previews(
+                    gray, clean_mask, obj_mask, [], banner="REFERANS KAYDEDILDI - YENI YAZI BEKLENIYOR"
                 )
-                return {"status": self.last_status, "motion_ratio": round(motion_ratio, 4), "queue_len": len(self.queue)}
+                return {"status": self.last_status, "queue_len": len(self.queue)}
         else:
-            self.prev_gray = gray.copy()
+            self.prev_gray = gray
 
-        # Yabancı nesne / kalem kilidi (MORPH_CLOSE yok, ince yazi harfleri bloklanmaz)
-        if self.object_filter:
-            blocked, obj_vis, obj_info = detect_foreign_object(
-                lab=lab,
-                margin=margin_eff,
-                mode=self.detection_mode,
-                baseline_lab=self.baseline_lab,
-                obj_diff_thresh=self.obj_diff_thresh,
-                obj_thick_r=obj_thick_eff,
-                obj_min_core_px=obj_core_eff,
-                res_scale=rs,
-                committed_mask=self.committed_mask if self.detection_mode == "diff" else None,
-            )
-            self.last_obj_info = obj_info
-            if blocked:
-                self.pending_ink_mask = None
-                self.pending_count = 0
-                self.frames_skipped += 1
-                self.last_preview_strokes = 0
-                self.last_preview_lines = 0
-                self.last_status = "ATLANDI_NESNE"
-                banner = f"ATLANDI_NESNE: {obj_info['max_thick_px']}px / cekirdek:{obj_info['core_px']}px"
-                self.debug_ink_jpg, self.debug_ink_clean_jpg = self._build_ink_preview(
-                    flat_gray, [], obj_mask=obj_vis, banner=banner
-                )
-                return {"status": self.last_status, "object": obj_info, "queue_len": len(self.queue)}
+        # 2. Otomatik yeni yazi modunda zaten islenmis parcalari ele
+        active_comps = comps if ignore_drawn else filter_new_components(
+            comps=comps,
+            drawn_mask=self.drawn_ink_mask,
+            px_per_mm=self.px_per_mm,
+            match_tol_mm=self.match_tol_mm,
+            min_dot_mm2=self.min_dot_mm2,
+            min_area_mm2=self.min_area_mm2,
+        )
 
-        # Geniş yumuşak gölge haritası (tam cozunurlukte diff modunda)
-        shadow_mask = np.zeros(flat_gray.shape, dtype=np.uint8)
-        if (
-            self.shadow_suppress
-            and self.detection_mode == "diff"
-            and self.baseline_bg_gray is not None
-            and self.baseline_bg_gray.shape == bg_gray.shape
-        ):
-            bg_in = bg_gray[margin_eff:self.warp_h - margin_eff, margin_eff:self.warp_w - margin_eff]
-            base_bg_in = self.baseline_bg_gray[margin_eff:self.warp_h - margin_eff, margin_eff:self.warp_w - margin_eff]
-            ratio = float(np.percentile(bg_in, 75)) / max(1.0, float(np.percentile(base_bg_in, 75)))
-            ratio = clamp_f(ratio, 0.65, 1.45)
-            bg_expected = np.clip(self.baseline_bg_gray.astype(np.float32) * ratio, 0, 255)
-            illum_drop = bg_expected - bg_gray.astype(np.float32)
-            shadow_mask = (illum_drop > 34.0).astype(np.uint8) * 255
-            shadow_mask[:margin_eff, :] = 0
-            shadow_mask[-margin_eff:, :] = 0
-            shadow_mask[:, :margin_eff] = 0
-            shadow_mask[:, -margin_eff:] = 0
-            sh_ratio = float(cv2.countNonZero(shadow_mask)) / float(max(1, self.warp_w * self.warp_h))
-            if not force and sh_ratio > 0.14:
-                self.pending_ink_mask = None
-                self.pending_count = 0
-                self.frames_skipped += 1
-                self.last_preview_strokes = 0
-                self.last_preview_lines = 0
-                self.last_status = "ATLANDI_GOLGE"
-                self.debug_ink_jpg, self.debug_ink_clean_jpg = self._build_ink_preview(
-                    flat_gray, [], obj_mask=shadow_mask, banner=f"ATLANDI_GOLGE ({sh_ratio*100:.1f}%)"
-                )
-                return {"status": self.last_status, "shadow_ratio": round(sh_ratio, 4), "queue_len": len(self.queue)}
-
-        # 3-kanal BGR en yuksek kontrast skor haritasi
-        if self.detection_mode == "diff" and self.baseline_flat_bgr is not None:
-            delta_bgr = np.clip(
-                self.baseline_flat_bgr.astype(np.float32) - flat_bgr.astype(np.float32), 0.0, 255.0
-            )
-            score = np.max(delta_bgr, axis=2)
-        else:
-            score = np.max(255.0 - flat_bgr.astype(np.float32), axis=2)
-
-        score[bg_gray < 48] = 0.0
-        score[:margin_eff, :] = 0.0
-        score[-margin_eff:, :] = 0.0
-        score[:, :margin_eff] = 0.0
-        score[:, -margin_eff:] = 0.0
-
-        if self.shadow_suppress and np.any(shadow_mask):
-            dil_sh = cv2.dilate(shadow_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_sh, k_sh)))
-            score[dil_sh > 0] = 0.0
-
-        if self.detection_mode == "diff" and self.committed_mask.shape == score.shape:
-            score[self.committed_mask > 0] = 0.0
-
-        high_th = float(self.ink_high)
-        low_th = max(2.0, high_th * self.ink_low_ratio)
-        ink_mask = hysteresis_threshold(score, low_th, high_th)
-
-        if self.bridge_px >= 3:
-            ink_mask = cv2.morphologyEx(
-                ink_mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bridge_eff, bridge_eff))
-            )
-
-        if self.detection_mode == "diff" and self.committed_mask.shape == ink_mask.shape:
-            ink_mask[self.committed_mask > 0] = 0
-
-        if self.detection_mode == "diff" and np.any(ink_mask):
-            nl, lb = cv2.connectedComponents(ink_mask, connectivity=8)
-            seed_counts = np.bincount(lb[score >= high_th], minlength=nl)
-            keep_seed = (seed_counts >= min_seed_eff).astype(np.uint8) * 255
-            keep_seed[0] = 0
-            ink_mask = keep_seed[lb]
-
-        ink_mask, kept_areas = filter_components(ink_mask, min_area_eff)
-
-        ink_ratio = float(cv2.countNonZero(ink_mask)) / float(self.warp_w * self.warp_h)
-        if ink_ratio == 0.0 or not kept_areas:
-            self.pending_ink_mask = None
-            self.pending_count = 0
-            self.debug_ink_jpg, self.debug_ink_clean_jpg = self._build_ink_preview(flat_gray, [])
-            self.last_preview_strokes = 0
-            self.last_preview_lines = 0
-            self.last_status = "YENI_YAZI_YOK"
-            return {"status": self.last_status, "paper_mode": self.paper_mode, "queue_len": len(self.queue)}
-
-        # Konfeti / yansıma benekleri koruması
-        if self.object_filter and len(kept_areas) >= 40:
-            tiny_n = sum(1 for a in kept_areas if a < tiny_area_eff)
-            if (float(tiny_n) / float(len(kept_areas))) >= 0.72:
-                self.pending_ink_mask = None
-                self.pending_count = 0
-                self.frames_skipped += 1
-                self.last_preview_strokes = 0
-                self.last_preview_lines = 0
-                self.last_status = "ATLANDI_PARAZIT"
-                self.debug_ink_jpg, self.debug_ink_clean_jpg = self._build_ink_preview(
-                    flat_gray, [], obj_mask=ink_mask, banner=f"ATLANDI_PARAZIT ({tiny_n}/{len(kept_areas)} benek)"
-                )
-                return {"status": self.last_status, "tiny": tiny_n, "total": len(kept_areas), "queue_len": len(self.queue)}
-
-        if not force and ink_ratio > 0.14:
-            self.pending_ink_mask = None
+        # Parazit / konfeti patlamasi korumasi
+        if len(active_comps) > 350:
+            self.pending_cand_mask = None
             self.pending_count = 0
             self.frames_skipped += 1
+            self.last_status = "ATLANDI_PARAZIT"
+            self.debug_ink_bin_jpg, self.debug_path_jpg, self.debug_clean_jpg = self._build_previews(
+                gray, clean_mask, obj_mask, [], banner=f"COK FAZLA PARCA ({len(active_comps)}) - ESIK ARTIRIN"
+            )
+            return {"status": self.last_status, "components": len(active_comps), "queue_len": len(self.queue)}
+
+        # 3. Harfleri grupla ve okuma sirasina diz
+        glyphs = segment_and_order_glyphs(
+            comps=active_comps,
+            px_per_mm=self.px_per_mm,
+            text_dir=self.text_dir,
+            min_area_mm2=self.min_area_mm2,
+            min_dot_mm2=self.min_dot_mm2,
+        )
+
+        if not glyphs:
+            self.pending_cand_mask = None
+            self.pending_count = 0
+            self.last_preview_glyphs = 0
             self.last_preview_strokes = 0
             self.last_preview_lines = 0
-            self.last_status = "ATLANDI_ASIRI_DEGISIM"
-            self.debug_ink_jpg, self.debug_ink_clean_jpg = self._build_ink_preview(
-                flat_gray, [], obj_mask=ink_mask, banner="ATLANDI_ASIRI_DEGISIM"
+            self.last_status = "YENI_YAZI_YOK" if not ignore_drawn else "YAZI_BULUNAMADI"
+            msg = "YENI YAZI YOK" if not ignore_drawn else "YAZI BULUNAMADI"
+            self.debug_ink_bin_jpg, self.debug_path_jpg, self.debug_clean_jpg = self._build_previews(
+                gray, clean_mask, obj_mask, [], banner=msg
             )
-            return {"status": self.last_status, "ink_ratio": round(ink_ratio, 4), "queue_len": len(self.queue)}
+            return {"status": self.last_status, "queue_len": len(self.queue)}
 
-        # Canlı "diff" modunda ardışık kare onayı
-        if not force and enqueue and self.detection_mode == "diff" and self.confirm_frames > 1:
-            if self.pending_ink_mask is not None and self.pending_ink_mask.shape == ink_mask.shape:
-                dk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_pend, k_pend))
-                a_d = cv2.dilate(ink_mask, dk)
-                b_d = cv2.dilate(self.pending_ink_mask, dk)
+        # Aday maske (otomatik mod 3 kararli kare onayi icin)
+        if is_live_auto and enqueue and self.confirm_frames > 1:
+            cand_mask = np.zeros((self.warp_h, self.warp_w), dtype=np.uint8)
+            for g in glyphs:
+                for c in (g.mains + g.marks):
+                    cand_mask[c.y:c.y + c.h, c.x:c.x + c.w] |= c.sub_mask
+            if self.pending_cand_mask is not None and self.pending_cand_mask.shape == cand_mask.shape:
+                dk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(3, int(round(1.5 * self.px_per_mm)) | 1),) * 2)
+                a_d = cv2.dilate(cand_mask, dk)
+                b_d = cv2.dilate(self.pending_cand_mask, dk)
                 inter = cv2.countNonZero(cv2.bitwise_and(a_d, b_d))
                 union = max(1, cv2.countNonZero(cv2.bitwise_or(a_d, b_d)))
-                if (float(inter) / float(union)) >= 0.50:
+                if (float(inter) / float(union)) >= 0.65:
                     self.pending_count += 1
                 else:
                     self.pending_count = 1
             else:
                 self.pending_count = 1
-            self.pending_ink_mask = ink_mask.copy()
+            self.pending_cand_mask = cand_mask
 
             if self.pending_count < self.confirm_frames:
-                self.last_preview_strokes = 0
-                self.last_preview_lines = 0
                 self.last_status = "ONAY_BEKLENIYOR"
-                self.debug_ink_jpg, self.debug_ink_clean_jpg = self._build_ink_preview(
-                    flat_gray,
+                self.debug_ink_bin_jpg, self.debug_path_jpg, self.debug_clean_jpg = self._build_previews(
+                    gray,
+                    clean_mask,
+                    obj_mask,
                     [],
-                    pending_mask=ink_mask,
-                    banner=f"ONAY BEKLENIYOR ({self.pending_count}/{self.confirm_frames})",
+                    pending_mask=cand_mask,
+                    banner=f"ONAY BEKLENIYOR ({self.pending_count}/{self.confirm_frames}) - {len(glyphs)} harf",
                 )
                 return {
                     "status": self.last_status,
+                    "glyphs": len(glyphs),
                     "pending": self.pending_count,
                     "required": self.confirm_frames,
                     "queue_len": len(self.queue),
                 }
 
-        # Tam Zhang-Suen -> opsiyonel sacak budama -> kenar bazli izleme -> opsiyonel dikme -> sadelestirme
-        skel = skeletonize_binary(ink_mask)
-        if spur_eff > 0:
-            skel = prune_skeleton_spurs(skel, spur_eff)
-
-        raw_polys = trace_skeleton_to_polylines(skel)
-        stitched = stitch_polylines(
-            raw_polys,
-            self.stitch_mm * self.px_per_mm,
-            hard_gap_px=0.25 * self.px_per_mm,
+        # 4. Harf harf merkez cizgi vektorlestirme ve G-code uretimi
+        glyph_strokes = vectorize_ordered_glyphs(
+            glyphs=glyphs,
+            px_per_mm=self.px_per_mm,
+            text_dir=self.text_dir,
+            stitch_mm=self.stitch_mm,
+            simplify_mm=self.simplify_mm,
+            min_stroke_mm=self.min_stroke_mm,
+            start_pen_px=self.last_pen_px,
         )
-        min_len_px = self.min_stroke_mm * self.px_per_mm
-        eps_px = self.simplify_mm * self.px_per_mm
-
-        clean_polys: List[np.ndarray] = []
-        for pl in stitched:
-            if not is_dot_polyline(pl) and polyline_length_px(pl) < min_len_px:
-                continue
-            sp = smooth_and_simplify(pl, eps_px, passes=self.smooth_passes, res_scale=rs)
-            if len(sp) >= 2:
-                clean_polys.append(sp)
-
-        if not clean_polys:
-            self.pending_ink_mask = None
+        stroke_count = sum(len(st) for _g, st in glyph_strokes)
+        if not glyph_strokes or stroke_count == 0:
+            self.pending_cand_mask = None
             self.pending_count = 0
+            self.last_preview_glyphs = 0
             self.last_preview_strokes = 0
             self.last_preview_lines = 0
-            self.debug_ink_jpg, self.debug_ink_clean_jpg = self._build_ink_preview(flat_gray, [])
             self.last_status = "CIZGI_CIKMIYOR"
+            self.debug_ink_bin_jpg, self.debug_path_jpg, self.debug_clean_jpg = self._build_previews(
+                gray, clean_mask, obj_mask, [], banner="GECERLI CIZGI CIKMADI"
+            )
             return {"status": self.last_status, "queue_len": len(self.queue)}
 
-        ordered = order_polylines_nearest(clean_polys, self.last_pen_px)
-        gcode_lines = self.build_gcode(ordered)
+        gcode_lines = self.build_gcode(glyph_strokes)
+        if stroke_count > MAX_STROKES_GUARD or len(gcode_lines) > MAX_LINES_GUARD:
+            self.pending_cand_mask = None
+            self.pending_count = 0
+            self.last_status = "ATLANDI_ANORMAL"
+            self.debug_ink_bin_jpg, self.debug_path_jpg, self.debug_clean_jpg = self._build_previews(
+                gray, clean_mask, obj_mask, [], banner=f"LIMIT ASILDI ({stroke_count} cizgi / {len(gcode_lines)} satir)"
+            )
+            return {"status": self.last_status, "strokes": stroke_count, "lines": len(gcode_lines)}
 
-        self.last_preview_strokes = len(ordered)
+        self.last_preview_glyphs = len(glyph_strokes)
+        self.last_preview_strokes = stroke_count
         self.last_preview_lines = len(gcode_lines)
-        self.last_gcode_preview = "\n".join(gcode_lines[:40]) + (
-            f"\n... (+{len(gcode_lines) - 40} satir)" if len(gcode_lines) > 40 else ""
+        self.last_gcode_preview = "\n".join(gcode_lines[:35]) + (
+            f"\n... (+{len(gcode_lines) - 35} satir)" if len(gcode_lines) > 35 else ""
         )
 
         added = 0
         if enqueue and gcode_lines:
             added = self._enqueue_lines_unlocked(gcode_lines)
-            self.last_pen_px = (float(ordered[-1][-1, 0]), float(ordered[-1][-1, 1]))
-            self.total_strokes += len(ordered)
-            self.pending_ink_mask = None
+            last_st = glyph_strokes[-1][1][-1]
+            self.last_pen_px = (float(last_st[-1, 0]), float(last_st[-1, 1]))
+            self.total_glyphs += len(glyph_strokes)
+            self.total_strokes += stroke_count
+            self.pending_cand_mask = None
             self.pending_count = 0
-            if self.detection_mode == "diff":
-                dk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_comm, k_comm))
-                new_cm = cv2.dilate(ink_mask, dk)
-                self.committed_mask = cv2.bitwise_or(self.committed_mask, new_cm)
-                cm_bool = new_cm > 0
-                if self.baseline_flat_bgr is not None and self.baseline_flat_bgr.shape == flat_bgr.shape:
-                    self.baseline_flat_bgr[cm_bool] = flat_bgr[cm_bool]
-                if self.baseline_lab is not None and self.baseline_lab.shape == lab.shape:
-                    self.baseline_lab[cm_bool] = lab[cm_bool]
-            self.last_status = "OK"
+            self.drawn_ink_mask = cv2.bitwise_or(self.drawn_ink_mask, clean_mask)
+            self.has_baseline = True
+            self.last_status = "KUYRUGA_EKLENDI"
         else:
             self.last_status = "ONIZLEME_HAZIR"
 
-        self.debug_ink_jpg, self.debug_ink_clean_jpg = self._build_ink_preview(flat_gray, ordered)
+        banner = (
+            f"OK: {len(glyph_strokes)} harf / {stroke_count} cizgi"
+            if enqueue
+            else f"ONIZLEME: {len(glyph_strokes)} harf / {stroke_count} cizgi (kuyruga atilmadi)"
+        )
+        self.debug_ink_bin_jpg, self.debug_path_jpg, self.debug_clean_jpg = self._build_previews(
+            gray, clean_mask, obj_mask, glyph_strokes, banner=banner
+        )
         return {
             "status": self.last_status,
-            "strokes": len(ordered),
-            "queued_lines": added,
+            "glyphs": len(glyph_strokes),
+            "strokes": stroke_count,
             "preview_lines": len(gcode_lines),
+            "queued_lines": added,
             "queue_len": len(self.queue),
             "paper_mode": self.paper_mode,
         }
 
     def process_frame(self, img: np.ndarray, force: bool = False) -> Dict[str, Any]:
         with self.lock:
-            auto_enqueue = (self.detection_mode == "diff") or force
-            return self._run_pipeline_unlocked(img, force=force, enqueue=auto_enqueue, save_as_last=True)
+            if force:
+                # Test dosyasi yuklemesinde yaziciyi koru: sadece tam onizleme olustur
+                return self._run_pipeline_unlocked(
+                    img, enqueue=False, ignore_drawn=True, save_as_last=True, is_live_auto=False
+                )
+            is_auto = (self.run_mode == "auto_new")
+            return self._run_pipeline_unlocked(
+                img, enqueue=is_auto, ignore_drawn=(not is_auto), save_as_last=True, is_live_auto=is_auto
+            )
 
-    def reprocess_last(self, enqueue: bool) -> Dict[str, Any]:
+    def reprocess_last(self, enqueue: bool, ignore_drawn: bool = True) -> Dict[str, Any]:
         with self.lock:
             if self.last_raw_img is None:
                 return {"status": "SON_KARE_YOK"}
-            return self._run_pipeline_unlocked(self.last_raw_img, force=True, enqueue=enqueue, save_as_last=False)
+            return self._run_pipeline_unlocked(
+                self.last_raw_img,
+                enqueue=enqueue,
+                ignore_drawn=ignore_drawn,
+                save_as_last=False,
+                is_live_auto=False,
+            )
+
+    def mark_current_drawn(self) -> Dict[str, Any]:
+        with self.lock:
+            if self.last_raw_img is None:
+                return {"ok": False, "status": "SON_KARE_YOK"}
+            corners = self._get_corners_unlocked(self.last_raw_img)
+            warped = warp_paper(self.last_raw_img, corners, self.warp_w, self.warp_h)
+            gray = cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY)
+            clean_mask, obj_mask, _comps, _has_obj = extract_ink_components(
+                gray=gray,
+                px_per_mm=self.px_per_mm,
+                win_mm=self.sauvola_win_mm,
+                sauvola_k=self.sauvola_k,
+                min_contrast=self.min_contrast,
+                border_margin_mm=self.border_margin_mm,
+                min_dot_mm2=self.min_dot_mm2,
+                max_stroke_r_mm=self.max_stroke_r_mm,
+            )
+            self.drawn_ink_mask = clean_mask.copy()
+            self.has_baseline = True
+            self.pending_cand_mask = None
+            self.pending_count = 0
+            self.last_status = "MEVCUT_YAZI_REFERANS_ALINDI"
+            self.debug_ink_bin_jpg, self.debug_path_jpg, self.debug_clean_jpg = self._build_previews(
+                gray, clean_mask, obj_mask, [], banner="MEVCUT YAZI ISLENDI SAYILDI"
+            )
+            return {"ok": True, "status": self.last_status}
+
+    def emergency_stop(self) -> None:
+        with self.lock:
+            self.queue.clear()
+            self.queue_epoch += 1
+            self.run_mode = "manual"
+            self.pending_cand_mask = None
+            self.pending_count = 0
+            self.last_status = "ACIL_DURDURULDU_MANUEL"
 
     def pull_lines(self, max_n: int) -> Tuple[List[str], int]:
         with self.lock:
@@ -1405,60 +1692,74 @@ class PlotterState:
 
     def update_settings(self, p: SettingsPayload) -> Dict[str, Any]:
         with self.lock:
-            res_changed = False
+            re_render = False
             if p.px_per_mm is not None:
-                new_ppm = round(clamp_f(p.px_per_mm, 4.0, 10.0), 1)
+                new_ppm = round(clamp_f(p.px_per_mm, 4.0, 8.0), 1)
                 if abs(new_ppm - self.px_per_mm) >= 0.1:
                     self.px_per_mm = new_ppm
                     self.warp_w = int(round(self.a5_w * self.px_per_mm))
                     self.warp_h = int(round(self.a5_h * self.px_per_mm))
-                    self._clear_baseline_unlocked()
-                    res_changed = True
+                    self._clear_drawn_unlocked()
+                    re_render = True
             orient_changed = False
             if p.orientation in ("portrait", "landscape") and p.orientation != self.orientation:
                 self._apply_orientation_unlocked(p.orientation)
                 orient_changed = True
-            if p.detection_mode in ("diff", "single"):
-                if p.detection_mode != self.detection_mode:
-                    self.detection_mode = p.detection_mode
-                    if p.detection_mode == "diff":
-                        self._clear_baseline_unlocked()
-            if p.ink_high is not None:
-                self.ink_high = clamp_i(p.ink_high, 4, 60)
-            if p.ink_low_ratio is not None:
-                self.ink_low_ratio = round(clamp_f(p.ink_low_ratio, 0.30, 0.90), 2)
-            if p.shadow_kernel is not None:
-                self.shadow_kernel = clamp_i(p.shadow_kernel, 13, 61) | 1
-            if p.border_margin_px is not None:
-                self.border_margin_px = clamp_i(p.border_margin_px, 4, 80)
-            if p.bridge_px is not None:
-                self.bridge_px = clamp_i(p.bridge_px, 1, 7)
-            if p.spur_len is not None:
-                self.spur_len = clamp_i(p.spur_len, 0, 14)
+                re_render = True
+            if p.run_mode in ("manual", "auto_new") and p.run_mode != self.run_mode:
+                self.run_mode = p.run_mode
+                self.pending_cand_mask = None
+                self.pending_count = 0
+                if p.run_mode == "auto_new":
+                    self.has_baseline = False
+                    self.last_status = "OTOMATIK_REFERANS_BEKLENIYOR"
+                else:
+                    self.last_status = "HAZIR_MANUEL"
+            if p.text_dir in ("lr", "tb_rl", "tb_lr", "rl"):
+                self.text_dir = p.text_dir
+                re_render = True
+            if p.sauvola_win_mm is not None:
+                self.sauvola_win_mm = round(clamp_f(p.sauvola_win_mm, 3.0, 18.0), 1)
+                re_render = True
+            if p.sauvola_k is not None:
+                self.sauvola_k = round(clamp_f(p.sauvola_k, 0.04, 0.35), 2)
+                re_render = True
+            if p.min_contrast is not None:
+                self.min_contrast = clamp_i(p.min_contrast, 6, 65)
+                re_render = True
+            if p.border_margin_mm is not None:
+                self.border_margin_mm = round(clamp_f(p.border_margin_mm, 1.0, 15.0), 1)
+                re_render = True
+            if p.min_area_mm2 is not None:
+                self.min_area_mm2 = round(clamp_f(p.min_area_mm2, 0.05, 5.0), 2)
+                re_render = True
+            if p.min_dot_mm2 is not None:
+                self.min_dot_mm2 = round(clamp_f(p.min_dot_mm2, 0.04, 2.0), 2)
+                re_render = True
+            if p.max_stroke_r_mm is not None:
+                self.max_stroke_r_mm = round(clamp_f(p.max_stroke_r_mm, 1.0, 10.0), 1)
+                re_render = True
             if p.stitch_mm is not None:
-                self.stitch_mm = round(clamp_f(p.stitch_mm, 0.0, 5.0), 2)
+                self.stitch_mm = round(clamp_f(p.stitch_mm, 0.0, 3.0), 2)
+                re_render = True
             if p.simplify_mm is not None:
-                self.simplify_mm = round(clamp_f(p.simplify_mm, 0.01, 1.2), 2)
-            if p.smooth_passes is not None:
-                self.smooth_passes = clamp_i(p.smooth_passes, 0, 3)
+                self.simplify_mm = round(clamp_f(p.simplify_mm, 0.04, 0.8), 2)
+                re_render = True
             if p.min_stroke_mm is not None:
-                self.min_stroke_mm = round(clamp_f(p.min_stroke_mm, 0.1, 8.0), 2)
-            if p.min_area is not None:
-                self.min_area = clamp_i(p.min_area, 1, 120)
+                self.min_stroke_mm = round(clamp_f(p.min_stroke_mm, 0.2, 5.0), 2)
+                re_render = True
+            if p.match_tol_mm is not None:
+                self.match_tol_mm = round(clamp_f(p.match_tol_mm, 0.5, 6.0), 1)
+            if p.confirm_frames is not None:
+                self.confirm_frames = clamp_i(p.confirm_frames, 1, 6)
             if p.skin_filter is not None:
                 self.skin_filter = bool(p.skin_filter)
-            if p.shadow_suppress is not None:
-                self.shadow_suppress = bool(p.shadow_suppress)
-            if p.object_filter is not None:
-                self.object_filter = bool(p.object_filter)
-            if p.obj_diff_thresh is not None:
-                self.obj_diff_thresh = clamp_i(p.obj_diff_thresh, 10, 55)
-            if p.obj_thick_r is not None:
-                self.obj_thick_r = round(clamp_f(p.obj_thick_r, 4.0, 20.0), 1)
-            if p.obj_min_core_px is not None:
-                self.obj_min_core_px = clamp_i(p.obj_min_core_px, 40, 2000)
-            if p.confirm_frames is not None:
-                self.confirm_frames = clamp_i(p.confirm_frames, 1, 4)
+            if p.show_boxes is not None:
+                self.show_boxes = bool(p.show_boxes)
+                re_render = True
+            if p.show_travel is not None:
+                self.show_travel = bool(p.show_travel)
+                re_render = True
             if p.z_down_mm is not None:
                 self.z_down_mm = round(clamp_f(p.z_down_mm, Z_MIN_HARD, Z_MAX_HARD - 0.5), 2)
             if p.z_up_mm is not None:
@@ -1476,8 +1777,14 @@ class PlotterState:
             elif p.move_now == "up":
                 self._push_front_unlocked([f"G0 Z{self.z_up_mm:.2f} F{Z_FEED}"])
 
-            if (orient_changed or res_changed) and self.last_raw_img is not None:
-                self._run_pipeline_unlocked(self.last_raw_img, force=True, enqueue=False, save_as_last=False)
+            if re_render and self.last_raw_img is not None:
+                self._run_pipeline_unlocked(
+                    self.last_raw_img,
+                    enqueue=False,
+                    ignore_drawn=(self.run_mode == "manual"),
+                    save_as_last=False,
+                    is_live_auto=False,
+                )
 
             return self._settings_dict_unlocked()
 
@@ -1485,25 +1792,23 @@ class PlotterState:
         return {
             "px_per_mm": self.px_per_mm,
             "orientation": self.orientation,
-            "detection_mode": self.detection_mode,
-            "ink_high": self.ink_high,
-            "ink_low_ratio": self.ink_low_ratio,
-            "shadow_kernel": self.shadow_kernel,
-            "border_margin_px": self.border_margin_px,
-            "bridge_px": self.bridge_px,
-            "spur_len": self.spur_len,
+            "run_mode": self.run_mode,
+            "text_dir": self.text_dir,
+            "sauvola_win_mm": self.sauvola_win_mm,
+            "sauvola_k": self.sauvola_k,
+            "min_contrast": self.min_contrast,
+            "border_margin_mm": self.border_margin_mm,
+            "min_area_mm2": self.min_area_mm2,
+            "min_dot_mm2": self.min_dot_mm2,
+            "max_stroke_r_mm": self.max_stroke_r_mm,
             "stitch_mm": self.stitch_mm,
             "simplify_mm": self.simplify_mm,
-            "smooth_passes": self.smooth_passes,
             "min_stroke_mm": self.min_stroke_mm,
-            "min_area": self.min_area,
-            "skin_filter": self.skin_filter,
-            "shadow_suppress": self.shadow_suppress,
-            "object_filter": self.object_filter,
-            "obj_diff_thresh": self.obj_diff_thresh,
-            "obj_thick_r": self.obj_thick_r,
-            "obj_min_core_px": self.obj_min_core_px,
+            "match_tol_mm": self.match_tol_mm,
             "confirm_frames": self.confirm_frames,
+            "skin_filter": self.skin_filter,
+            "show_boxes": self.show_boxes,
+            "show_travel": self.show_travel,
             "z_down_mm": self.z_down_mm,
             "z_up_mm": self.z_up_mm,
             "bed_origin_x": self.bed_origin_x,
@@ -1516,8 +1821,8 @@ class PlotterState:
                 self.queue.clear()
                 self.queue_epoch += 1
             if mode in ("baseline", "all"):
-                self._clear_baseline_unlocked()
-                self.last_status = "REFERANS_SIFIRLANDI"
+                self._clear_drawn_unlocked()
+                self.last_status = "REFERANS_TEMIZLENDI"
             if mode in ("corners", "all"):
                 self.manual_corners_norm = None
                 self.locked_corners = None
@@ -1531,28 +1836,32 @@ class PlotterState:
         with self.lock:
             self.manual_corners_norm = ordered
             self.locked_corners = None
-            self._clear_baseline_unlocked()
+            self._clear_drawn_unlocked()
             self.paper_mode = "MANUEL_KOSE"
             self.last_status = "MANUEL_KOSE_KAYDEDILDI"
             if self.last_raw_img is not None:
-                self._run_pipeline_unlocked(self.last_raw_img, force=True, enqueue=False, save_as_last=False)
+                self._run_pipeline_unlocked(
+                    self.last_raw_img, enqueue=False, ignore_drawn=True, save_as_last=False, is_live_auto=False
+                )
 
     def status(self) -> Dict[str, Any]:
         with self.lock:
             now = time.time()
             return {
                 "status": self.last_status,
+                "run_mode": self.run_mode,
                 "paper_mode": self.paper_mode,
-                "has_baseline": self.baseline_flat_bgr is not None,
+                "has_baseline": self.has_baseline,
                 "queue_len": len(self.queue),
                 "queue_epoch": self.queue_epoch,
                 "pending_count": self.pending_count,
-                "last_obj_info": self.last_obj_info,
                 "frames_received": self.frames_received,
                 "frames_skipped": self.frames_skipped,
+                "total_glyphs": self.total_glyphs,
                 "total_strokes": self.total_strokes,
                 "total_lines_queued": self.total_lines_queued,
                 "total_lines_pulled": self.total_lines_pulled,
+                "last_preview_glyphs": self.last_preview_glyphs,
                 "last_preview_strokes": self.last_preview_strokes,
                 "last_preview_lines": self.last_preview_lines,
                 "last_frame_age_s": round(now - self.last_frame_at, 1) if self.last_frame_at else None,
@@ -1614,9 +1923,26 @@ def marlin_report(payload: MarlinReportPayload, x_api_key: Optional[str] = Heade
 
 
 @app.post("/api/reprocess")
-def reprocess(enqueue: int = Query(default=0), x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+def reprocess(
+    enqueue: int = Query(default=0),
+    ignore_drawn: int = Query(default=1),
+    x_api_key: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
     verify_key(x_api_key)
-    return state.reprocess_last(enqueue=(enqueue == 1))
+    return state.reprocess_last(enqueue=(enqueue == 1), ignore_drawn=(ignore_drawn == 1))
+
+
+@app.post("/api/mark_drawn")
+def mark_drawn(x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    verify_key(x_api_key)
+    return state.mark_current_drawn()
+
+
+@app.post("/api/stop")
+def emergency_stop(x_api_key: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    verify_key(x_api_key)
+    state.emergency_stop()
+    return {"ok": True, "status": "ACIL_DURDURULDU_MANUEL"}
 
 
 @app.get("/api/settings")
@@ -1685,9 +2011,9 @@ def get_debug_image(kind: str, x_api_key: Optional[str] = Header(default=None)) 
         data = {
             "raw": state.debug_raw_jpg,
             "warped": state.debug_warped_jpg,
-            "flat": state.debug_flat_jpg,
-            "ink": state.debug_ink_jpg,
-            "ink_clean": state.debug_ink_clean_jpg,
+            "ink_bin": state.debug_ink_bin_jpg,
+            "path": state.debug_path_jpg,
+            "clean": state.debug_clean_jpg,
         }.get(kind)
     if not data:
         return Response(status_code=204)
@@ -1700,7 +2026,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Bulut El Yazisi Plotter Paneli</title>
+<title>Plotter v4 - Harf Sirali Sauvola Paneli</title>
 <style>
   body{font-family:system-ui,-apple-system,sans-serif;background:#101012;color:#ececec;margin:0;padding:14px;font-size:13px}
   .bar{display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin-bottom:12px}
@@ -1709,56 +2035,57 @@ DASHBOARD_HTML = r"""<!doctype html>
   input[type=range]{padding:0;accent-color:#26d07c;width:130px}
   button{cursor:pointer}button:hover{background:#2d2d35}button:disabled{opacity:.45;cursor:not-allowed}
   .primary{background:#1d5e41;border-color:#2c8a60}.primary:hover{background:#247551}
-  .warn{background:#5d2525;border-color:#8a3636}.warn:hover{background:#732d2d}
+  .danger{background:#7d1f1f;border-color:#b53636;font-weight:700}.danger:hover{background:#962727}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:10px}
   .card{background:#18181c;border:1px solid #2e2e36;border-radius:8px;padding:10px}
   .card h3{margin:0 0 8px;font-size:13px;color:#b8b8c2;display:flex;justify-content:space-between;align-items:center;gap:6px}
   canvas,img{width:100%;height:auto;border-radius:4px;background:#000;display:block}
-  .ctrl-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:10px;margin-top:10px}
+  .ctrl-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px;margin-top:10px}
   .row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:6px 0}
   .row label{color:#c9c9d4;white-space:nowrap}
-  .val{min-width:38px;text-align:right;font-variant-numeric:tabular-nums;color:#26d07c}
+  .val{min-width:42px;text-align:right;font-variant-numeric:tabular-nums;color:#26d07c}
   pre{background:#141418;border:1px solid #2e2e36;border-radius:6px;padding:9px;overflow:auto;font-size:12px;margin:8px 0 0;max-height:220px}
   .badge{color:#26d07c;font-weight:600}
 </style>
 </head>
 <body>
 <div class="bar">
-  <input id="apiKey" type="password" placeholder="API_KEY girin" style="min-width:190px">
-  <button onclick="saveKey()">Kaydet ve Yenile</button>
+  <input id="apiKey" type="password" placeholder="API_KEY girin" style="min-width:170px">
+  <button onclick="saveKey()">Baglan</button>
+  <button class="danger" onclick="post('/api/stop')">ACIL DURDUR &amp; KUYRUGU SIL</button>
+  <button class="primary" onclick="sendPreviewToQueue()">Onizlenen Yaziyi Cizdir</button>
+  <button onclick="post('/api/mark_drawn')">Mevcut Yaziyi Islendi Say</button>
   <button onclick="post('/api/reset?mode=baseline')">Referansi Sifirla</button>
-  <button class="warn" onclick="post('/api/reset?mode=queue')">Kuyrugu Temizle</button>
-  <button onclick="post('/api/reset?mode=all')">Tam Sifirla</button>
   <button onclick="post('/api/test_square')">Test Karesi</button>
-  <button id="btnHome" onclick="sendHome()">Home (h)</button>
-  <button onclick="post('/api/action/up')">Kalem Yukari (u)</button>
-  <button onclick="post('/api/action/down')">Kalem Asagi (d)</button>
-  <button onclick="post('/api/action/corners')">4 Kose (c)</button>
+  <button id="btnHome" onclick="sendHome()">Home</button>
+  <button onclick="post('/api/action/up')">Yukari</button>
+  <button onclick="post('/api/action/down')">Asagi</button>
+  <button onclick="post('/api/action/corners')">4 Kose</button>
   <input id="fileIn" type="file" accept="image/*" onchange="uploadTest(event)">
 </div>
 
 <div class="grid">
   <div class="card">
-    <h3>1. Ham Kare (4 kose tikla: Sol-Ust, Sag-Ust, Sag-Alt, Sol-Alt)</h3>
+    <h3>1. Ham Kare (4 kose: Sol-Ust, Sag-Ust, Sag-Alt, Sol-Alt)</h3>
     <canvas id="rawCanvas" width="640" height="480"></canvas>
     <div style="margin-top:5px;color:#aaa" id="cornerInfo">Secili kose: 0/4</div>
   </div>
   <div class="card">
-    <h3><span id="midTitle">2. Golgesiz A5</span>
-      <select id="viewMode" onchange="refreshImgs()">
-        <option value="flat">Golgesiz</option>
-        <option value="warped">Duzeltilmis</option>
+    <h3><span id="midTitle">2. Sauvola Murekkep</span>
+      <select id="midView" onchange="refreshImgs()">
+        <option value="ink_bin">Sauvola Ikili</option>
+        <option value="warped">Duzeltilmis A5</option>
       </select>
     </h3>
     <img id="midImg" alt="">
   </div>
   <div class="card">
-    <h3>3. Algilanan Yazi &amp; G-code Yolu
+    <h3>3. Harf Sirasi &amp; G-code Yolu
       <span>
         <span class="badge" id="strokeBadge" style="margin-right:6px"></span>
         <select id="inkView" onchange="refreshImgs()">
-          <option value="ink">Detayli</option>
-          <option value="ink_clean">Sadece G-code</option>
+          <option value="path">Detayli (Numarali)</option>
+          <option value="clean">Sadece G-code</option>
         </select>
       </span>
     </h3>
@@ -1768,7 +2095,21 @@ DASHBOARD_HTML = r"""<!doctype html>
 
 <div class="ctrl-grid">
   <div class="card">
-    <h3>Tam Cozunurluk Yazi &amp; Filtre Ayarlari</h3>
+    <h3>Calisma Modu, Yazi Yonu &amp; Sauvola Ayarlari</h3>
+    <div class="row"><label>Calisma Modu</label>
+      <select id="runMode" onchange="pushSettings()">
+        <option value="manual">Manuel Onay (Guvenli - Onerilen)</option>
+        <option value="auto_new">Otomatik (Sadece Yeni Harfler)</option>
+      </select>
+    </div>
+    <div class="row"><label>Yazi Yonu (Siralama)</label>
+      <select id="textDir" onchange="pushSettings()">
+        <option value="lr">Yatay (Soldan-Saga)</option>
+        <option value="tb_rl">90° Sag (Ustten-Alta, ustler sagda)</option>
+        <option value="tb_lr">90° Sol (Alttan-Uste, ustler solda)</option>
+        <option value="rl">180° Ters</option>
+      </select>
+    </div>
     <div class="row"><label>Kagit Yonu</label>
       <select id="orientation" onchange="pushSettings()">
         <option value="portrait">Dikey A5 (148x210)</option>
@@ -1778,44 +2119,29 @@ DASHBOARD_HTML = r"""<!doctype html>
     <div class="row"><label>Cozunurluk (px/mm)</label>
       <select id="pxPerMm" onchange="pushSettings()">
         <option value="4">4.0 (592x840)</option>
-        <option value="6">6.0 (888x1260)</option>
-        <option value="8">8.0 (1184x1680 - Varsayilan)</option>
-        <option value="10">10.0 (1480x2100 - Maksimum)</option>
+        <option value="6">6.0 (888x1260 - Dengeli)</option>
+        <option value="8">8.0 (1184x1680 - Yuksek)</option>
       </select>
     </div>
-    <div class="row"><label>Algilama Modu</label>
-      <select id="detMode" onchange="pushSettings()">
-        <option value="diff">Yeni Yazi (Referans Farki)</option>
-        <option value="single">Tek Kare (Tum Yaziyi Oku)</option>
-      </select>
-    </div>
-    <div class="row"><label>Murekkep Esigi</label><input id="inkHigh" type="range" min="4" max="60" oninput="updLbl('inkHigh')"><span class="val" id="inkHighVal">16</span></div>
-    <div class="row"><label>Alt Esik Orani</label><input id="inkLowRatio" type="range" min="0.30" max="0.90" step="0.05" oninput="updLbl('inkLowRatio')"><span class="val" id="inkLowRatioVal">0.55</span></div>
-    <div class="row"><label>Golge Cekirdegi*</label><input id="shadowKernel" type="range" min="13" max="61" step="2" oninput="updLbl('shadowKernel')"><span class="val" id="shadowKernelVal">31</span></div>
-    <div class="row"><label>Kenar Boslugu (px)*</label><input id="borderMargin" type="range" min="4" max="50" oninput="updLbl('borderMargin')"><span class="val" id="borderMarginVal">16</span></div>
-    <div class="row"><label>Kopruleme (px)*</label>
-      <select id="bridgePx"><option value="1">1 (Kapali)</option><option value="3">3 (Hafif)</option><option value="5">5 (Guclu)</option></select>
-    </div>
-    <div class="row"><label>Sacak Budama (px)*</label><input id="spurLen" type="range" min="0" max="12" oninput="updLbl('spurLen')"><span class="val" id="spurLenVal">0</span></div>
-    <div class="row"><label>Uc Dikme (mm)</label><input id="stitchMm" type="range" min="0" max="4.0" step="0.1" oninput="updLbl('stitchMm')"><span class="val" id="stitchMmVal">0.0</span></div>
-    <div class="row"><label>Sadelestirme (mm)</label><input id="simplifyMm" type="range" min="0.01" max="0.90" step="0.01" oninput="updLbl('simplifyMm')"><span class="val" id="simplifyMmVal">0.05</span></div>
-    <div class="row"><label>Yumusatma Gecisi</label><input id="smoothPasses" type="range" min="0" max="3" step="1" oninput="updLbl('smoothPasses')"><span class="val" id="smoothPassesVal">0</span></div>
-    <div class="row"><label>Min Cizgi (mm)</label><input id="minStrokeMm" type="range" min="0.1" max="5.0" step="0.1" oninput="updLbl('minStrokeMm')"><span class="val" id="minStrokeMmVal">0.3</span></div>
-    <div class="row"><label>Min Alan (px)*</label><input id="minArea" type="range" min="1" max="60" oninput="updLbl('minArea')"><span class="val" id="minAreaVal">4</span></div>
-    <hr style="border:0;border-top:1px solid #2e2e36;margin:8px 0">
-    <div class="row"><label>Nesne/Kalem Esigi</label><input id="objDiffThresh" type="range" min="10" max="55" oninput="updLbl('objDiffThresh')"><span class="val" id="objDiffThreshVal">26</span></div>
-    <div class="row"><label>Kalinlik Yaricapi*</label><input id="objThickR" type="range" min="4.0" max="20.0" step="0.5" oninput="updLbl('objThickR')"><span class="val" id="objThickRVal">10.0</span></div>
-    <div class="row"><label>Min Cekirdek (px)*</label><input id="objMinCorePx" type="range" min="40" max="2000" step="20" oninput="updLbl('objMinCorePx')"><span class="val" id="objMinCorePxVal">400</span></div>
-    <div class="row"><label>Onay Karesi</label><input id="confirmFrames" type="range" min="1" max="4" step="1" oninput="updLbl('confirmFrames')"><span class="val" id="confirmFramesVal">2</span></div>
-    <div style="color:#8d8d99;font-size:11px;margin:2px 0 6px">* 4.0 px/mm referans olcegidir; secilen cozunurluge gore otomatik olceklenir.</div>
+    <div class="row"><label>Sauvola k (hassasiyet)</label><input id="sauvolaK" type="range" min="0.04" max="0.35" step="0.01" oninput="updLbl('sauvolaK')"><span class="val" id="sauvolaKVal">0.14</span></div>
+    <div class="row"><label>Min Kontrast (gurultu eng.)</label><input id="minContrast" type="range" min="6" max="65" oninput="updLbl('minContrast')"><span class="val" id="minContrastVal">18</span></div>
+    <div class="row"><label>Pencere Boyutu (mm)</label><input id="sauvolaWinMm" type="range" min="3.0" max="18.0" step="0.5" oninput="updLbl('sauvolaWinMm')"><span class="val" id="sauvolaWinMmVal">8.0</span></div>
+    <div class="row"><label>Kenar Boslugu (mm)</label><input id="borderMarginMm" type="range" min="1.0" max="15.0" step="0.5" oninput="updLbl('borderMarginMm')"><span class="val" id="borderMarginMmVal">4.0</span></div>
+    <div class="row"><label>Min Harf Alani (mm2)</label><input id="minAreaMm2" type="range" min="0.05" max="4.0" step="0.05" oninput="updLbl('minAreaMm2')"><span class="val" id="minAreaMm2Val">0.35</span></div>
+    <div class="row"><label>Min Nokta Alani (mm2)</label><input id="minDotMm2" type="range" min="0.04" max="1.5" step="0.02" oninput="updLbl('minDotMm2')"><span class="val" id="minDotMm2Val">0.15</span></div>
+    <div class="row"><label>Max Cizgi Yaricap (mm)</label><input id="maxStrokeRMm" type="range" min="1.0" max="10.0" step="0.5" oninput="updLbl('maxStrokeRMm')"><span class="val" id="maxStrokeRMmVal">3.5</span></div>
+    <div class="row"><label>Ayni Parca Birlestir (mm)</label><input id="stitchMm" type="range" min="0" max="3.0" step="0.1" oninput="updLbl('stitchMm')"><span class="val" id="stitchMmVal">0.6</span></div>
+    <div class="row"><label>Sadelestirme (mm)</label><input id="simplifyMm" type="range" min="0.04" max="0.80" step="0.02" oninput="updLbl('simplifyMm')"><span class="val" id="simplifyMmVal">0.12</span></div>
+    <div class="row"><label>Min Cizgi Uzunlugu (mm)</label><input id="minStrokeMm" type="range" min="0.2" max="5.0" step="0.1" oninput="updLbl('minStrokeMm')"><span class="val" id="minStrokeMmVal">0.8</span></div>
+    <div class="row"><label>Eski Yazi Toleransi (mm)</label><input id="matchTolMm" type="range" min="0.5" max="6.0" step="0.5" oninput="updLbl('matchTolMm')"><span class="val" id="matchTolMmVal">2.5</span></div>
+    <div class="row"><label>Oto Onay Karesi</label><input id="confirmFrames" type="range" min="1" max="6" step="1" oninput="updLbl('confirmFrames')"><span class="val" id="confirmFramesVal">3</span></div>
     <div class="row" style="flex-wrap:wrap">
-      <label><input id="objectFilter" type="checkbox"> Kalem/Nesne Kilidi</label>
-      <label><input id="skinFilter" type="checkbox"> El Filtresi</label>
-      <label><input id="shadowSuppress" type="checkbox"> Golge Bastirma</label>
+      <label><input id="skinFilter" type="checkbox" onchange="pushSettings()"> El Filtresi</label>
+      <label><input id="showBoxes" type="checkbox" onchange="pushSettings()"> Harf Kutulari</label>
+      <label><input id="showTravel" type="checkbox" onchange="pushSettings()"> Gecis Cizgisi</label>
     </div>
     <div class="bar" style="margin:8px 0 0">
-      <button onclick="previewLast()">Onizle (Kuyruga Atma)</button>
-      <button class="primary" onclick="sendPreviewToQueue()">Onizlenen Yaziyi Cizdir</button>
+      <button onclick="previewLast()">Ayarlari Uygula &amp; Onizle</button>
     </div>
   </div>
 
@@ -1854,12 +2180,11 @@ DASHBOARD_HTML = r"""<!doctype html>
       </div>
     </div>
     <div class="bar" style="margin:6px 0">
-      <button onclick="probeAction('read')">Mevcut Oku (M851)</button>
+      <button onclick="probeAction('read')">Oku (M851)</button>
       <button onclick="probeAction('set')">Uygula (M851)</button>
-      <button class="primary" onclick="probeAction('save')">EEPROM Kaydet (M500)</button>
+      <button class="primary" onclick="probeAction('save')">Kaydet (M500)</button>
     </div>
     <div style="color:#aaa;font-size:12px">Son Marlin: <span id="marlinMsg">-</span></div>
-    <div style="color:#aaa;font-size:12px;margin-top:4px">Renkler: <span style="color:#45b6ff">Mavi=Islendi</span> · <span style="color:#ff5252">Kirmizi=Engellenen Nesne/Kalem</span> · <span style="color:#ffbb33">Turuncu=Onay Bekliyor</span> · <span style="color:#26d07c">Yesil=Cizim Yolu</span></div>
     <pre id="gcodeBox">G-code onizlemesi bekleniyor...</pre>
   </div>
 </div>
@@ -1901,25 +2226,23 @@ function collectSettings(moveNow){
   return {
     px_per_mm: parseFloat(document.getElementById('pxPerMm').value),
     orientation: document.getElementById('orientation').value,
-    detection_mode: document.getElementById('detMode').value,
-    ink_high: parseInt(document.getElementById('inkHigh').value, 10),
-    ink_low_ratio: parseFloat(document.getElementById('inkLowRatio').value),
-    shadow_kernel: parseInt(document.getElementById('shadowKernel').value, 10),
-    border_margin_px: parseInt(document.getElementById('borderMargin').value, 10),
-    bridge_px: parseInt(document.getElementById('bridgePx').value, 10),
-    spur_len: parseInt(document.getElementById('spurLen').value, 10),
+    run_mode: document.getElementById('runMode').value,
+    text_dir: document.getElementById('textDir').value,
+    sauvola_win_mm: parseFloat(document.getElementById('sauvolaWinMm').value),
+    sauvola_k: parseFloat(document.getElementById('sauvolaK').value),
+    min_contrast: parseInt(document.getElementById('minContrast').value, 10),
+    border_margin_mm: parseFloat(document.getElementById('borderMarginMm').value),
+    min_area_mm2: parseFloat(document.getElementById('minAreaMm2').value),
+    min_dot_mm2: parseFloat(document.getElementById('minDotMm2').value),
+    max_stroke_r_mm: parseFloat(document.getElementById('maxStrokeRMm').value),
     stitch_mm: parseFloat(document.getElementById('stitchMm').value),
     simplify_mm: parseFloat(document.getElementById('simplifyMm').value),
-    smooth_passes: parseInt(document.getElementById('smoothPasses').value, 10),
     min_stroke_mm: parseFloat(document.getElementById('minStrokeMm').value),
-    min_area: parseInt(document.getElementById('minArea').value, 10),
-    skin_filter: document.getElementById('skinFilter').checked,
-    shadow_suppress: document.getElementById('shadowSuppress').checked,
-    object_filter: document.getElementById('objectFilter').checked,
-    obj_diff_thresh: parseInt(document.getElementById('objDiffThresh').value, 10),
-    obj_thick_r: parseFloat(document.getElementById('objThickR').value),
-    obj_min_core_px: parseInt(document.getElementById('objMinCorePx').value, 10),
+    match_tol_mm: parseFloat(document.getElementById('matchTolMm').value),
     confirm_frames: parseInt(document.getElementById('confirmFrames').value, 10),
+    skin_filter: document.getElementById('skinFilter').checked,
+    show_boxes: document.getElementById('showBoxes').checked,
+    show_travel: document.getElementById('showTravel').checked,
     z_down_mm: parseFloat(document.getElementById('zDown').value),
     z_up_mm: parseFloat(document.getElementById('zUp').value),
     bed_origin_x: parseFloat(document.getElementById('originX').value),
@@ -1931,22 +2254,21 @@ function collectSettings(moveNow){
 function applySettingsToUi(s){
   document.getElementById('pxPerMm').value = String(Math.round(s.px_per_mm));
   document.getElementById('orientation').value = s.orientation;
-  document.getElementById('detMode').value = s.detection_mode;
+  document.getElementById('runMode').value = s.run_mode;
+  document.getElementById('textDir').value = s.text_dir;
   const map = {
-    inkHigh:'ink_high', inkLowRatio:'ink_low_ratio', shadowKernel:'shadow_kernel',
-    borderMargin:'border_margin_px', spurLen:'spur_len', stitchMm:'stitch_mm',
-    simplifyMm:'simplify_mm', smoothPasses:'smooth_passes', minStrokeMm:'min_stroke_mm',
-    minArea:'min_area', objDiffThresh:'obj_diff_thresh', objThickR:'obj_thick_r',
-    objMinCorePx:'obj_min_core_px', confirmFrames:'confirm_frames'
+    sauvolaK:'sauvola_k', minContrast:'min_contrast', sauvolaWinMm:'sauvola_win_mm',
+    borderMarginMm:'border_margin_mm', minAreaMm2:'min_area_mm2', minDotMm2:'min_dot_mm2',
+    maxStrokeRMm:'max_stroke_r_mm', stitchMm:'stitch_mm', simplifyMm:'simplify_mm',
+    minStrokeMm:'min_stroke_mm', matchTolMm:'match_tol_mm', confirmFrames:'confirm_frames'
   };
   Object.keys(map).forEach(k=>{
     document.getElementById(k).value = s[map[k]];
     updLbl(k);
   });
-  document.getElementById('bridgePx').value = String(s.bridge_px);
   document.getElementById('skinFilter').checked = !!s.skin_filter;
-  document.getElementById('shadowSuppress').checked = !!s.shadow_suppress;
-  document.getElementById('objectFilter').checked = !!s.object_filter;
+  document.getElementById('showBoxes').checked = !!s.show_boxes;
+  document.getElementById('showTravel').checked = !!s.show_travel;
   document.getElementById('zDown').value = s.z_down_mm;
   document.getElementById('zUp').value = s.z_up_mm;
   document.getElementById('originX').value = s.bed_origin_x;
@@ -1960,26 +2282,24 @@ async function pushSettings(moveNow){
     body: JSON.stringify(collectSettings(moveNow))
   });
   if(r.ok){
-    const s = await r.json();
-    applySettingsToUi(s);
+    applySettingsToUi(await r.json());
   }
   await refreshAll();
 }
 
 async function previewLast(){
   await pushSettings();
-  await post('/api/reprocess?enqueue=0');
+  await post('/api/reprocess?enqueue=0&ignore_drawn=1');
 }
 
 async function sendPreviewToQueue(){
   await pushSettings();
-  await post('/api/reprocess?enqueue=1');
+  await post('/api/reprocess?enqueue=1&ignore_drawn=' + (document.getElementById('runMode').value === 'manual' ? '1' : '0'));
 }
 
 async function stepZ(id, delta){
   const el = document.getElementById(id);
-  const v = Math.max(0, Math.min(40, (parseFloat(el.value) || 0) + delta));
-  el.value = v.toFixed(2);
+  el.value = Math.max(0, Math.min(40, (parseFloat(el.value) || 0) + delta)).toFixed(2);
   await pushSettings(id === 'zDown' ? 'down' : 'up');
 }
 
@@ -1989,9 +2309,8 @@ async function stepProbe(delta){
     el.value = document.getElementById('probeReadout').textContent.replace(' mm','');
   }
   const cur = parseFloat(el.value);
-  if(isNaN(cur)){ alert('Once Mevcut Oku (M851) yapin veya bir deger girin.'); return; }
-  const v = Math.max(-6, Math.min(0.5, cur + delta));
-  el.value = v.toFixed(2);
+  if(isNaN(cur)){ alert('Once Oku (M851) yapin.'); return; }
+  el.value = Math.max(-6, Math.min(0.5, cur + delta)).toFixed(2);
   await post('/api/probe_z', {action:'set', z_offset_mm: parseFloat(el.value)});
 }
 
@@ -2054,11 +2373,11 @@ document.getElementById('rawCanvas').addEventListener('click', async (ev)=>{
 
 async function refreshImgs(){
   if(!getKey()) return;
-  const vm = document.getElementById('viewMode').value;
-  document.getElementById('midTitle').textContent = vm === 'flat' ? '2. Golgesiz A5' : '2. Duzeltilmis A5';
+  const mv = document.getElementById('midView').value;
+  document.getElementById('midTitle').textContent = mv === 'ink_bin' ? '2. Sauvola Murekkep' : '2. Duzeltilmis A5';
   const uRaw = await loadImg('raw');
   if(uRaw){ const im = new Image(); im.onload=()=>{ rawImgObj=im; drawRaw(); URL.revokeObjectURL(uRaw); }; im.src=uRaw; }
-  const uMid = await loadImg(vm);
+  const uMid = await loadImg(mv);
   if(uMid){ const el=document.getElementById('midImg'); if(el.dataset.u) URL.revokeObjectURL(el.dataset.u); el.src=uMid; el.dataset.u=uMid; }
   const imv = document.getElementById('inkView').value;
   const uInk = await loadImg(imv);
@@ -2074,7 +2393,7 @@ async function refreshAll(){
   if(!settingsLoaded && data.settings){ applySettingsToUi(data.settings); settingsLoaded = true; }
   document.getElementById('probeReadout').textContent = (data.probe_z_offset !== null && data.probe_z_offset !== undefined) ? data.probe_z_offset.toFixed(2) + ' mm' : 'bilinmiyor';
   document.getElementById('marlinMsg').textContent = data.last_marlin_msg || '-';
-  document.getElementById('strokeBadge').textContent = data.last_preview_strokes + ' cizgi / ' + data.last_preview_lines + ' satir';
+  document.getElementById('strokeBadge').textContent = data.last_preview_glyphs + ' harf / ' + data.last_preview_strokes + ' cizgi / ' + data.last_preview_lines + ' satir';
   document.getElementById('gcodeBox').textContent = data.last_gcode_preview || 'G-code onizlemesi bekleniyor...';
   const clean = Object.assign({}, data);
   delete clean.last_gcode_preview;
